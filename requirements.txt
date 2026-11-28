@@ -1,1 +1,2 @@
 yt-dlp[default]
+rich>=13.7

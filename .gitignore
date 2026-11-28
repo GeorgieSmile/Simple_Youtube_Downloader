@@ -1,4 +1,16 @@
 downloader.log
+downloader.log.*
 archive.txt
 completed_channels.txt
 downloads/
+cookies.txt
+*.cookies.txt
+config.toml
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+dist/
+*.egg-info/
+.DS_Store

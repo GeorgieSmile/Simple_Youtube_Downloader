@@ -1,0 +1,46 @@
+# Copy this file to `config.toml` to set your personal defaults.
+# `config.toml` is gitignored and auto-loaded when present.
+# CLI flags always override values set here.
+
+# Download mode: "audio" or "video"
+mode = "audio"
+
+# Output format:
+#   audio: "opus" (default, no re-encode), "m4a", "mp3", "flac", "wav"
+#   video: "mp4" (default), "mkv", "webm"
+format = "opus"
+
+# Max video height in pixels for video mode (0 = best available)
+max_height = 1080
+
+# Paths
+output_dir = "downloads"
+channels_file = "channels.txt"
+archive_file = "archive.txt"
+completed_file = "completed_channels.txt"
+log_file = "downloader.log"
+
+# Duration bounds in seconds (channels/playlists only; 0 = no limit)
+min_duration = 120
+max_duration = 5400
+
+# Throttling & retries
+rate_limit = "2M"     # e.g. "2M", "500K", "0" (unlimited)
+sleep_min = 5
+sleep_max = 15
+sleep_requests = 2
+max_retries = 3
+retry_wait = 30
+max_filename_bytes = 150
+
+# Optional sidecar files
+subtitles = false
+sub_langs = "en"
+metadata = false
+
+# Optional bot-bypass cookies (uncomment at most ONE)
+# browser = "firefox"
+# cookies = "cookies.txt"
+
+# Optional incremental cutoff in days (uncomment to enable by default)
+# since = 30

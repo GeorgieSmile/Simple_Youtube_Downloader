@@ -1,8 +1,7 @@
-# Add one YouTube channel per line.
-# Supports @handles or full URLs.
+# Add one YouTube target per line: @handle, channel URL, playlist URL, or video URL.
 # Lines starting with # are ignored.
 #
 # Examples:
 # @LinusTechTips
 # https://www.youtube.com/@mkbhd
-
+# https://www.youtube.com/playlist?list=PL...
