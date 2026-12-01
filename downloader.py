@@ -6,72 +6,30 @@ import os
 import re
 import shutil
 import signal
+import sys
 import threading
 import tomllib
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, NamedTuple, cast, get_args, get_type_hints
 from urllib.parse import urlparse, urlunparse
 
 import yt_dlp
-from rich.console import Console
-from rich.markup import escape
-from rich.progress import (
-    BarColumn,
-    DownloadColumn,
-    Progress,
-    SpinnerColumn,
-    TaskID,
-    TextColumn,
-    TimeRemainingColumn,
-    TransferSpeedColumn,
-)
-from rich.table import Table
 from yt_dlp.utils import DownloadCancelled
 
-# ── Defaults & Constants ───────────────────────────────────────────────────────
-
-CHANNELS_FILE = "channels.txt"
-COMPLETED_FILE = "completed_channels.txt"
-OUTPUT_DIR = "downloads"
-ARCHIVE_FILE = "archive.txt"
-LOG_FILE = "downloader.log"
 DEFAULT_CONFIG_FILE = "config.toml"
-
-SLEEP_MIN = 5  # min seconds between downloads
-SLEEP_MAX = 15  # max seconds between downloads
-SLEEP_REQUESTS = 2  # seconds between HTTP requests within an extraction
-RATE_LIMIT = 2 * 1024 * 1024  # 2 MB/s (0 = unlimited)
-MAX_FILENAME_BYTES = 150  # max UTF-8 byte length for output filenames
-MIN_DURATION = 120  # seconds — skip videos shorter than 2 min (channels/playlists)
-MAX_DURATION = 5400  # seconds — skip videos longer than 90 min (channels/playlists)
-MAX_RETRIES = 3  # retry attempts per target
-RETRY_WAIT = 30  # base seconds to wait before retrying (exponential backoff)
-MAX_RETRY_WAIT = 300  # cap exponential backoff at 5 min
-DATE_CUTOFF_STREAK = 5  # consecutive old videos before stopping a channel in --since mode
-LOG_MAX_BYTES = 5 * 1024 * 1024  # 5 MB rotating log
-LOG_BACKUP_COUNT = 3
-
+MAX_RETRY_WAIT = 300
+DATE_CUTOFF_STREAK = 5
 AUDIO_FORMATS = ("opus", "m4a", "mp3", "flac", "wav")
 VIDEO_FORMATS = ("mp4", "mkv", "webm")
 CHANNEL_TABS = ("/videos", "/shorts", "/streams", "/playlists", "/releases", "/podcasts")
 CHANNEL_NON_VIDEO_TABS = ("/featured", "/about", "/community", "/channels", "/home")
 YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"}
-SCHEMELESS_YOUTUBE_PREFIXES = (
-    "youtube.com/",
-    "www.youtube.com/",
-    "m.youtube.com/",
-    "music.youtube.com/",
-    "youtu.be/",
-    "www.youtu.be/",
-)
-BOT_BLOCK_PATTERNS = (
-    "sign in to confirm",
-    "not a bot",
-)
+SCHEMELESS_YT_RE = re.compile(r"^(?:(?:www|m|music)\.)?youtube\.com/|^(?:www\.)?youtu\.be/", re.I)
+BOT_BLOCK_PATTERNS = ("sign in to confirm", "not a bot")
 RATE_LIMIT_PATTERNS = (
     "http error 429",
     "too many requests",
@@ -80,375 +38,162 @@ RATE_LIMIT_PATTERNS = (
     "rate-limit",
 )
 # Matches yt-dlp's windowsfilenames fullwidth replacements so byte-trimming stays exact
-WINDOWS_FILENAME_MAP = str.maketrans(
-    {
-        ":": "：",
-        "?": "？",
-        "*": "＊",
-        '"': "＂",
-        "<": "＜",
-        ">": "＞",
-        "|": "｜",
-        "/": "⧸",
-        "\\": "⧹",
-    }
-)
+WINDOWS_FILENAME_MAP = str.maketrans(':?*"<>|/\\', "：？＊＂＜＞｜⧸⧹")
+TOML_ALIASES = {"format": "fmt", "cookies": "cookiefile"}
+TOML_EXCLUDED = {"targets", "dry_run"}
 
 TargetKind = Literal["channel", "playlist", "video", "url"]
 Mode = Literal["audio", "video"]
-
 log = logging.getLogger("simple_youtube_downloader")
-
-
-# ── Configuration ──────────────────────────────────────────────────────────────
 
 
 @dataclass
 class AppConfig:
     targets: list[str] = field(default_factory=list)
-    channels_file: str = CHANNELS_FILE
-    completed_file: str = COMPLETED_FILE
-    output_dir: str = OUTPUT_DIR
-    archive_file: str = ARCHIVE_FILE
-    log_file: str = LOG_FILE
+    channels_file: str = "channels.txt"
+    completed_file: str = "completed_channels.txt"
+    output_dir: str = "downloads"
+    archive_file: str = "archive.txt"
+    log_file: str = "downloader.log"
     mode: Mode = "audio"
     fmt: str = "opus"
     max_height: int = 1080
     since: int | None = None
     browser: str | None = None
     cookiefile: str | None = None
-    min_duration: int = MIN_DURATION
-    max_duration: int = MAX_DURATION
-    rate_limit: int = RATE_LIMIT
-    sleep_min: int = SLEEP_MIN
-    sleep_max: int = SLEEP_MAX
-    sleep_requests: int = SLEEP_REQUESTS
-    max_filename_bytes: int = MAX_FILENAME_BYTES
-    max_retries: int = MAX_RETRIES
-    retry_wait: int = RETRY_WAIT
+    min_duration: int = 120
+    max_duration: int = 5400
+    rate_limit: int = 2 * 1024 * 1024
+    sleep_min: int = 5
+    sleep_max: int = 15
+    sleep_requests: int = 2
+    max_filename_bytes: int = 150
+    max_retries: int = 3
+    retry_wait: int = 30
     subtitles: bool = False
     sub_langs: str = "en"
     metadata: bool = False
     dry_run: bool = False
 
 
-CONFIG_KEY_MAP: dict[str, str] = {
-    "channels_file": "channels_file",
-    "completed_file": "completed_file",
-    "output_dir": "output_dir",
-    "archive_file": "archive_file",
-    "log_file": "log_file",
-    "mode": "mode",
-    "format": "fmt",
-    "max_height": "max_height",
-    "since": "since",
-    "browser": "browser",
-    "cookies": "cookiefile",
-    "cookiefile": "cookiefile",
-    "min_duration": "min_duration",
-    "max_duration": "max_duration",
-    "rate_limit": "rate_limit",
-    "sleep_min": "sleep_min",
-    "sleep_max": "sleep_max",
-    "sleep_requests": "sleep_requests",
-    "max_filename_bytes": "max_filename_bytes",
-    "max_retries": "max_retries",
-    "retry_wait": "retry_wait",
-    "subtitles": "subtitles",
-    "sub_langs": "sub_langs",
-    "metadata": "metadata",
-}
+class Target(NamedTuple):
+    raw: str
+    url: str
+    kind: TargetKind
+    canonical_key: str
 
-INT_CONFIG_ATTRS = {
-    "max_height",
-    "since",
-    "min_duration",
-    "max_duration",
-    "sleep_min",
-    "sleep_max",
-    "sleep_requests",
-    "max_filename_bytes",
-    "max_retries",
-    "retry_wait",
-}
-BOOL_CONFIG_ATTRS = {"subtitles", "metadata"}
-STR_CONFIG_ATTRS = {
-    "channels_file",
-    "completed_file",
-    "output_dir",
-    "archive_file",
-    "log_file",
-    "mode",
-    "fmt",
-    "browser",
-    "cookiefile",
-    "sub_langs",
-}
+
+class SummaryRow(NamedTuple):
+    target: str
+    kind: str
+    saved: int
+    skipped: int
+    errors: int
+    outcome: str
+    last_error: str | None = None
 
 
 def parse_rate_limit(value: int | float | str) -> int:
     """Parse a bandwidth limit like '2M', '500K', '0', or raw bytes/sec."""
-    if isinstance(value, bool):
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         raise ValueError("rate_limit must be an integer or string (examples: 2M, 500K, 0)")
     if isinstance(value, (int, float)):
         if value < 0:
             raise ValueError("rate_limit must be >= 0")
         return int(value)
-    if not isinstance(value, str):
-        raise ValueError(f"Invalid rate limit type: {type(value).__name__}")
     text = value.strip().upper()
     if text in ("0", "NONE", "UNLIMITED", ""):
         return 0
     match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([KMG])?B?(?:/S)?", text)
     if not match:
         raise ValueError(f"Invalid rate limit: {value!r} (examples: 2M, 500K, 0)")
-    num = float(match.group(1))
-    unit = match.group(2)
-    multipliers = {None: 1, "K": 1024, "M": 1024**2, "G": 1024**3}
-    return int(num * multipliers[unit])
+    return int(
+        float(match.group(1)) * {None: 1, "K": 1024, "M": 1024**2, "G": 1024**3}[match.group(2)]
+    )
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="syd",
-        description="Simple YouTube Downloader — channels, playlists, and videos.",
+    p = argparse.ArgumentParser(prog="syd", description="Simple YouTube Downloader.")
+    p.add_argument("targets", nargs="*", help="YouTube URLs or @handles (default: channels.txt).")
+    m = p.add_mutually_exclusive_group()
+    m.add_argument("--audio", action="store_const", const="audio", dest="mode", help="Audio only.")
+    m.add_argument("--video", action="store_const", const="video", dest="mode", help="Video+audio.")
+    p.add_argument("-f", "--format", dest="fmt", help="opus/m4a/mp3/flac/wav or mp4/mkv/webm.")
+    p.add_argument("--max-height", type=int, metavar="PX", help="Max video height (0=best).")
+    p.add_argument("-o", "--output", dest="output_dir", metavar="DIR", help="Output directory.")
+    p.add_argument("--file", dest="channels_file", metavar="PATH", help="Targets file path.")
+    p.add_argument(
+        "--config", metavar="PATH", help=f"TOML config (default: ./{DEFAULT_CONFIG_FILE})."
     )
-    parser.add_argument(
-        "targets",
-        nargs="*",
-        help="Optional YouTube URLs or @handles. Reads channels.txt when omitted.",
-    )
-    mode_group = parser.add_mutually_exclusive_group()
-    mode_group.add_argument(
-        "--audio",
-        action="store_const",
-        const="audio",
-        dest="mode",
-        help="Download audio only (default).",
-    )
-    mode_group.add_argument(
-        "--video",
-        action="store_const",
-        const="video",
-        dest="mode",
-        help="Download video + audio.",
-    )
-    parser.add_argument(
-        "-f",
-        "--format",
-        dest="fmt",
-        type=str,
-        default=None,
-        help=(
-            "Output format. Audio: opus (default), m4a, mp3, flac, wav. "
-            "Video: mp4 (default), mkv, webm."
-        ),
-    )
-    parser.add_argument(
-        "--max-height",
-        type=int,
-        default=None,
-        metavar="PX",
-        help="Max video height in pixels for --video mode (default: 1080, 0 = best).",
-    )
-    parser.add_argument(
-        "-o",
-        "--output",
-        dest="output_dir",
-        type=str,
-        default=None,
-        metavar="DIR",
-        help=f"Output directory (default: {OUTPUT_DIR}).",
-    )
-    parser.add_argument(
-        "--file",
-        dest="channels_file",
-        type=str,
-        default=None,
-        metavar="PATH",
-        help=(
-            "Targets list file used when no positional targets are given "
-            f"(default: {CHANNELS_FILE})."
-        ),
-    )
-    parser.add_argument(
-        "--config",
-        type=str,
-        default=None,
-        metavar="PATH",
-        help=f"Path to TOML config file (auto-loads ./{DEFAULT_CONFIG_FILE} if present).",
-    )
-    parser.add_argument(
-        "--since",
-        type=int,
-        default=None,
-        metavar="DAYS",
-        help="Incremental mode: only download videos uploaded in the last N days.",
-    )
-    parser.add_argument(
-        "--min-duration",
-        type=int,
-        default=None,
-        metavar="SEC",
-        help=f"Skip videos shorter than SEC seconds (default: {MIN_DURATION}, 0 = no limit).",
-    )
-    parser.add_argument(
-        "--max-duration",
-        type=int,
-        default=None,
-        metavar="SEC",
-        help=f"Skip videos longer than SEC seconds (default: {MAX_DURATION}, 0 = no limit).",
-    )
-    parser.add_argument(
-        "--rate-limit",
-        type=str,
-        default=None,
-        metavar="RATE",
-        help="Bandwidth limit per stream, e.g. 2M, 500K, 0 for unlimited (default: 2M).",
-    )
-    parser.add_argument(
-        "--browser",
-        type=str,
-        default=None,
-        metavar="BROWSER",
-        help="Load cookies from browser (e.g. firefox, chrome).",
-    )
-    parser.add_argument(
-        "--cookies",
-        dest="cookiefile",
-        type=str,
-        default=None,
-        metavar="FILE",
-        help="Path to a Netscape-format cookies.txt file.",
-    )
-    parser.add_argument(
-        "--subtitles",
-        action="store_true",
-        default=None,
-        help="Download manual and auto-generated subtitles (.vtt).",
-    )
-    parser.add_argument(
-        "--sub-langs",
-        type=str,
-        default=None,
-        metavar="LANGS",
-        help="Comma-separated subtitle languages when --subtitles is enabled (default: en).",
-    )
-    parser.add_argument(
-        "--metadata",
-        action="store_true",
-        default=None,
-        help="Save full yt-dlp .info.json metadata alongside each file.",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        default=False,
-        help="Simulate run and show what would be downloaded without writing files.",
-    )
-    return parser
+    p.add_argument("--since", type=int, metavar="DAYS", help="Only videos from last N days.")
+    p.add_argument("--min-duration", type=int, metavar="SEC", help="Min duration sec (0=none).")
+    p.add_argument("--max-duration", type=int, metavar="SEC", help="Max duration sec (0=none).")
+    p.add_argument("--rate-limit", metavar="RATE", help="Bandwidth limit, e.g. 2M, 500K, 0.")
+    p.add_argument("--browser", metavar="NAME", help="Browser for cookies (firefox, chrome).")
+    p.add_argument("--cookies", dest="cookiefile", metavar="FILE", help="Netscape cookies.txt.")
+    p.add_argument("--subtitles", action="store_true", default=None, help="Download subtitles.")
+    p.add_argument("--sub-langs", metavar="LANGS", help="Subtitle languages (default: en).")
+    p.add_argument("--metadata", action="store_true", default=None, help="Save .info.json.")
+    p.add_argument("--dry-run", action="store_true", help="Simulate without writing files.")
+    return p
 
 
 def load_toml_config(
-    config_path: Path,
-    warn_fn: Callable[[str], None] | None = None,
+    config_path: Path, warn_fn: Callable[[str], None] | None = None
 ) -> dict[str, Any]:
-    with config_path.open("rb") as f:
-        raw = tomllib.load(f)
+    raw = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    hints = get_type_hints(AppConfig)
+    valid = {f.name for f in fields(AppConfig)} - TOML_EXCLUDED
     parsed: dict[str, Any] = {}
     for key, val in raw.items():
-        if key not in CONFIG_KEY_MAP:
-            msg = f"Ignoring unknown config key in {config_path}: {key}"
-            if warn_fn is not None:
-                warn_fn(msg)
-            else:
-                log.warning(msg)
+        attr = TOML_ALIASES.get(key, key)
+        if attr not in valid:
+            (warn_fn or log.warning)(f"Ignoring unknown config key in {config_path}: {key}")
             continue
-        attr = CONFIG_KEY_MAP[key]
         if attr == "rate_limit":
             parsed[attr] = parse_rate_limit(val)
-        elif attr in INT_CONFIG_ATTRS:
-            if isinstance(val, bool) or not isinstance(val, int):
-                raise ValueError(f"Config key {key!r} must be an integer, got {type(val).__name__}")
-            parsed[attr] = val
-        elif attr in BOOL_CONFIG_ATTRS:
-            if not isinstance(val, bool):
-                raise ValueError(f"Config key {key!r} must be a boolean, got {type(val).__name__}")
-            parsed[attr] = val
-        elif attr in STR_CONFIG_ATTRS:
-            if not isinstance(val, str):
-                raise ValueError(f"Config key {key!r} must be a string, got {type(val).__name__}")
-            parsed[attr] = val
-        else:
-            parsed[attr] = val
+            continue
+        hint = hints[attr]
+        exp: type = bool if hint is bool else int if hint is int or int in get_args(hint) else str
+        if (exp is int and isinstance(val, bool)) or not isinstance(val, exp):
+            raise ValueError(f"Config key {key!r} must be {exp.__name__}, got {type(val).__name__}")
+        parsed[attr] = val
     return parsed
 
 
 def resolve_config(
-    argv: Sequence[str] | None = None,
-    warn_fn: Callable[[str], None] | None = None,
+    argv: Sequence[str] | None = None, warn_fn: Callable[[str], None] | None = None
 ) -> tuple[AppConfig, bool]:
-    """Build AppConfig with precedence: defaults < config.toml < CLI flags.
-
-    Returns (config, explicit_duration_flags).
-    """
+    """Build AppConfig with precedence: defaults < config.toml < CLI flags."""
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     cfg = AppConfig()
 
-    config_path: Path | None = None
-    if args.config is not None:
-        config_path = Path(args.config)
-        if not config_path.exists():
-            parser.error(f"Config file not found: {config_path}")
-    elif Path(DEFAULT_CONFIG_FILE).exists():
-        config_path = Path(DEFAULT_CONFIG_FILE)
+    cfg_path = Path(args.config) if args.config else Path(DEFAULT_CONFIG_FILE)
+    if args.config and not cfg_path.exists():
+        parser.error(f"Config file not found: {cfg_path}")
 
-    config_values: dict[str, Any] = {}
-    if config_path is not None:
+    cfg_vals: dict[str, Any] = {}
+    if cfg_path.exists():
         try:
-            config_values = load_toml_config(config_path, warn_fn=warn_fn)
+            cfg_vals = load_toml_config(cfg_path, warn_fn=warn_fn)
         except (tomllib.TOMLDecodeError, ValueError) as exc:
-            parser.error(f"Invalid config file {config_path}: {exc}")
-        for attr, val in config_values.items():
+            parser.error(f"Invalid config file {cfg_path}: {exc}")
+        for attr, val in cfg_vals.items():
             setattr(cfg, attr, val)
 
-    # Normalize mode/format and adapt default format when CLI switches mode
-    if isinstance(cfg.mode, str):
-        cfg.mode = cast(Mode, cfg.mode.lower())
-    if isinstance(cfg.fmt, str):
-        cfg.fmt = cfg.fmt.lower()
-
-    if args.mode is not None:
-        cfg.mode = args.mode
-    if args.fmt is not None:
-        cfg.fmt = args.fmt.lower()
-    elif "fmt" not in config_values or (
-        args.mode is not None
-        and (
-            (cfg.mode == "video" and cfg.fmt not in VIDEO_FORMATS)
-            or (cfg.mode == "audio" and cfg.fmt not in AUDIO_FORMATS)
-        )
-    ):
+    cfg.mode = cast(Mode, (args.mode or cfg.mode).lower())
+    cfg.fmt = (cfg.fmt if args.fmt is None else args.fmt).lower()
+    allowed = VIDEO_FORMATS if cfg.mode == "video" else AUDIO_FORMATS
+    if args.fmt is None and ("fmt" not in cfg_vals or (args.mode and cfg.fmt not in allowed)):
         cfg.fmt = "mp4" if cfg.mode == "video" else "opus"
 
-    cli_overrides = (
-        "max_height",
-        "output_dir",
-        "channels_file",
-        "since",
-        "min_duration",
-        "max_duration",
-        "browser",
-        "cookiefile",
-        "subtitles",
-        "sub_langs",
-        "metadata",
-    )
-    for attr in cli_overrides:
-        val = getattr(args, attr)
-        if val is not None:
-            setattr(cfg, attr, val)
+    for f in fields(AppConfig):
+        if (
+            f.name not in ("targets", "mode", "fmt", "rate_limit", "dry_run")
+            and (val := getattr(args, f.name, None)) is not None
+        ):
+            setattr(cfg, f.name, val)
 
     if args.rate_limit is not None:
         try:
@@ -458,209 +203,134 @@ def resolve_config(
 
     cfg.dry_run = bool(args.dry_run)
     cfg.targets = list(args.targets)
-    explicit_duration_flags = args.min_duration is not None or args.max_duration is not None
-    return cfg, explicit_duration_flags
-
-
-# ── Logging & Preflight ────────────────────────────────────────────────────────
+    return cfg, (args.min_duration is not None or args.max_duration is not None)
 
 
 def configure_file_logging(log_file: str) -> None:
     log.setLevel(logging.INFO)
     log.handlers.clear()
     log.propagate = False
-    handler = RotatingFileHandler(
-        log_file,
-        maxBytes=LOG_MAX_BYTES,
-        backupCount=LOG_BACKUP_COUNT,
-        encoding="utf-8",
+    h = RotatingFileHandler(log_file, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
+    h.setFormatter(
+        logging.Formatter("%(asctime)s  %(levelname)-7s  %(message)s", "%Y-%m-%d %H:%M:%S")
     )
-    handler.setFormatter(
-        logging.Formatter(
-            "%(asctime)s  %(levelname)-7s  %(message)s",
-            datefmt="%Y-%m-%d %H:%M:%S",
-        )
-    )
-    log.addHandler(handler)
+    log.addHandler(h)
 
 
 def run_preflight_checks(cfg: AppConfig) -> tuple[list[str], list[str]]:
-    """Validate configuration and external tools. Returns (errors, warnings)."""
     errors: list[str] = []
-    warnings: list[str] = []
-
     if cfg.mode not in ("audio", "video"):
         errors.append(f"Unsupported mode {cfg.mode!r}. Choose from: audio, video.")
-    elif cfg.mode == "audio" and cfg.fmt not in AUDIO_FORMATS:
-        errors.append(
-            f"Unsupported audio format {cfg.fmt!r}. Choose from: {', '.join(AUDIO_FORMATS)}."
-        )
-    elif cfg.mode == "video" and cfg.fmt not in VIDEO_FORMATS:
-        errors.append(
-            f"Unsupported video format {cfg.fmt!r}. Choose from: {', '.join(VIDEO_FORMATS)}."
-        )
+    elif cfg.fmt not in (ok := AUDIO_FORMATS if cfg.mode == "audio" else VIDEO_FORMATS):
+        errors.append(f"Unsupported {cfg.mode} format {cfg.fmt!r}. Choose: {', '.join(ok)}.")
 
-    if cfg.browser and cfg.cookiefile:
-        errors.append("Cannot use both --browser and --cookies at the same time. Pick one.")
-    if cfg.cookiefile and not Path(cfg.cookiefile).is_file():
-        errors.append(f"Cookies file not found: {cfg.cookiefile}")
-
-    if cfg.since is not None and cfg.since < 0:
-        errors.append("--since must be >= 0.")
-    if cfg.min_duration < 0 or cfg.max_duration < 0:
-        errors.append("--min-duration and --max-duration must be >= 0.")
-    if cfg.min_duration > 0 and cfg.max_duration > 0 and cfg.min_duration > cfg.max_duration:
-        errors.append(
-            f"--min-duration ({cfg.min_duration}s) cannot exceed "
-            f"--max-duration ({cfg.max_duration}s)."
-        )
-    if cfg.max_height < 0:
-        errors.append("--max-height must be >= 0.")
-    if cfg.max_filename_bytes < 40:
-        errors.append("max_filename_bytes must be at least 40.")
-    if cfg.max_retries < 1:
-        errors.append("max_retries must be >= 1.")
-    if cfg.retry_wait < 0:
-        errors.append("retry_wait must be >= 0.")
-    if cfg.sleep_min < 0 or cfg.sleep_max < 0 or cfg.sleep_requests < 0:
-        errors.append("sleep_min, sleep_max, and sleep_requests must be >= 0.")
-    if cfg.sleep_max < cfg.sleep_min:
-        errors.append(
-            f"sleep_max ({cfg.sleep_max}s) cannot be less than sleep_min ({cfg.sleep_min}s)."
-        )
-
-    if not cfg.dry_run and shutil.which("ffmpeg") is None:
-        errors.append("ffmpeg not found on PATH. Install ffmpeg before downloading.")
-
-    if shutil.which("deno") is None:
-        warnings.append(
-            "deno not found on PATH — yt-dlp may need deno (or another JS runtime) "
-            "for YouTube challenges."
-        )
-
-    return errors, warnings
-
-
-# ── Targets, URL Normalization & Completion State ──────────────────────────────
-
-
-@dataclass(frozen=True)
-class Target:
-    raw: str
-    url: str
-    kind: TargetKind
-    canonical_key: str
+    bad_dur = cfg.min_duration > 0 and cfg.max_duration > 0 and cfg.min_duration > cfg.max_duration
+    checks = [
+        (bool(cfg.browser and cfg.cookiefile), "Cannot use both --browser and --cookies."),
+        (
+            bool(cfg.cookiefile and not Path(cfg.cookiefile).is_file()),
+            f"Cookies not found: {cfg.cookiefile}",
+        ),
+        (cfg.since is not None and cfg.since < 0, "--since must be >= 0."),
+        (
+            cfg.min_duration < 0 or cfg.max_duration < 0,
+            "--min-duration/--max-duration must be >= 0.",
+        ),
+        (
+            bad_dur,
+            f"--min-duration ({cfg.min_duration}s) exceeds --max-duration ({cfg.max_duration}s).",
+        ),
+        (cfg.max_height < 0, "--max-height must be >= 0."),
+        (cfg.max_filename_bytes < 40, "max_filename_bytes must be >= 40."),
+        (cfg.max_retries < 1, "max_retries must be >= 1."),
+        (cfg.retry_wait < 0, "retry_wait must be >= 0."),
+        (min(cfg.sleep_min, cfg.sleep_max, cfg.sleep_requests) < 0, "sleep values must be >= 0."),
+        (
+            cfg.sleep_max < cfg.sleep_min,
+            f"sleep_max ({cfg.sleep_max}s) < sleep_min ({cfg.sleep_min}s).",
+        ),
+        (not cfg.dry_run and shutil.which("ffmpeg") is None, "ffmpeg not found on PATH."),
+    ]
+    errors.extend(msg for failed, msg in checks if failed)
+    warns = (
+        ["deno not found on PATH — yt-dlp may need a JS runtime for YouTube challenges."]
+        if shutil.which("deno") is None
+        else []
+    )
+    return errors, warns
 
 
 def parse_target(raw: str) -> Target:
     """Classify and normalize a YouTube handle, channel URL, playlist URL, or video URL."""
-    cleaned = raw.strip()
-    if cleaned.lower().startswith(SCHEMELESS_YOUTUBE_PREFIXES):
-        cleaned = f"https://{cleaned}"
+    s = raw.strip()
+    url = f"https://{s}" if SCHEMELESS_YT_RE.match(s) else s
+    if not url.startswith(("http://", "https://")):
+        tab = f"/{url if url.startswith('@') else '@' + url}/videos"
+        return Target(s, f"https://www.youtube.com{tab}", "channel", f"channel:{tab.lower()}")
 
-    if cleaned.startswith(("http://", "https://")):
-        parsed = urlparse(cleaned)
-        host = parsed.netloc.lower()
-        path = parsed.path.rstrip("/")
-
-        if host in ("youtu.be", "www.youtu.be"):
+    p = urlparse(url)
+    host, path = p.netloc.lower(), p.path.rstrip("/")
+    low = path.lower()
+    if host in ("youtu.be", "www.youtu.be") or (
+        host in YOUTUBE_HOSTS
+        and (low == "/watch" or low.startswith(("/shorts/", "/live/", "/embed/")))
+    ):
+        return Target(s, url, "video", f"video:{url}")
+    if host in YOUTUBE_HOSTS:
+        if low == "/playlist":
+            return Target(s, url, "playlist", f"playlist:{url}")
+        if low.endswith(CHANNEL_TABS):
             return Target(
-                raw=raw.strip(), url=cleaned, kind="video", canonical_key=f"video:{cleaned}"
+                s,
+                urlunparse(("https", "www.youtube.com", path, "", "", "")),
+                "channel",
+                f"channel:{low}",
             )
-
-        if host in YOUTUBE_HOSTS:
-            lower_path = path.lower()
-            if lower_path == "/watch" or lower_path.startswith(("/shorts/", "/live/", "/embed/")):
-                return Target(
-                    raw=raw.strip(), url=cleaned, kind="video", canonical_key=f"video:{cleaned}"
-                )
-            if lower_path == "/playlist":
-                return Target(
-                    raw=raw.strip(),
-                    url=cleaned,
-                    kind="playlist",
-                    canonical_key=f"playlist:{cleaned}",
-                )
-            if lower_path.endswith(CHANNEL_TABS):
-                normalized_url = urlunparse(("https", "www.youtube.com", path, "", "", ""))
-                return Target(
-                    raw=raw.strip(),
-                    url=normalized_url,
-                    kind="channel",
-                    canonical_key=f"channel:{lower_path}",
-                )
-            if lower_path.startswith(("/@", "/channel/", "/c/", "/user/")) and path:
-                for non_video_tab in CHANNEL_NON_VIDEO_TABS:
-                    if lower_path.endswith(non_video_tab):
-                        path = path[: -len(non_video_tab)]
-                        break
-                tab_path = f"{path}/videos"
-                normalized_url = urlunparse(("https", "www.youtube.com", tab_path, "", "", ""))
-                return Target(
-                    raw=raw.strip(),
-                    url=normalized_url,
-                    kind="channel",
-                    canonical_key=f"channel:{tab_path.lower()}",
-                )
-
-        return Target(raw=raw.strip(), url=cleaned, kind="url", canonical_key=f"url:{cleaned}")
-
-    handle = cleaned if cleaned.startswith("@") else f"@{cleaned}"
-    tab_path = f"/{handle}/videos"
-    return Target(
-        raw=raw.strip(),
-        url=f"https://www.youtube.com{tab_path}",
-        kind="channel",
-        canonical_key=f"channel:{tab_path.lower()}",
-    )
+        if low.startswith(("/@", "/channel/", "/c/", "/user/")) and path:
+            for tab in CHANNEL_NON_VIDEO_TABS:
+                if low.endswith(tab):
+                    path = path[: -len(tab)]
+                    break
+            tab = f"{path}/videos"
+            return Target(
+                s,
+                urlunparse(("https", "www.youtube.com", tab, "", "", "")),
+                "channel",
+                f"channel:{tab.lower()}",
+            )
+    return Target(s, url, "url", f"url:{url}")
 
 
-def truncate_filename_title(
-    title: str,
-    video_id: str,
-    ext: str,
-    max_filename_bytes: int,
-) -> str:
+def truncate_filename_title(title: str, video_id: str, ext: str, max_filename_bytes: int) -> str:
     """Return a Windows-safe title byte-trimmed so '<title> [<id>].<ext>' <= max_filename_bytes."""
-    sanitized = re.sub(r"[\x00-\x1f\x7f]+", " ", title).translate(WINDOWS_FILENAME_MAP).strip()
-    ext_len = max(len(ext), 4)  # reserve at least 4 bytes (e.g. .opus / .flac / .webm)
-    suffix_bytes = len(f" [{video_id}].".encode()) + ext_len
-    max_title_bytes = max(1, max_filename_bytes - suffix_bytes)
-    encoded = sanitized.encode("utf-8")
-    if len(encoded) > max_title_bytes:
-        sanitized = encoded[:max_title_bytes].decode("utf-8", errors="ignore")
-    return sanitized.rstrip(" .") or video_id or "video"
+    clean = re.sub(r"[\x00-\x1f\x7f]+", " ", title).translate(WINDOWS_FILENAME_MAP).strip()
+    limit = max(1, max_filename_bytes - len(f" [{video_id}].".encode()) - max(len(ext), 4))
+    raw = clean.encode("utf-8")
+    if len(raw) > limit:
+        clean = raw[:limit].decode("utf-8", errors="ignore")
+    return clean.rstrip(" .") or video_id or "video"
 
 
 def load_targets_from_file(path: str) -> list[str]:
-    file_path = Path(path)
-    if not file_path.exists():
+    p = Path(path)
+    if not p.exists():
         raise FileNotFoundError(f"{path} not found.")
-    targets: list[str] = []
-    with file_path.open("r", encoding="utf-8") as f:
-        for line in f:
-            stripped = line.strip()
-            if stripped and not stripped.startswith("#"):
-                targets.append(stripped)
-    return targets
+    return [
+        t for ln in p.read_text("utf-8").splitlines() if (t := ln.strip()) and not t.startswith("#")
+    ]
 
 
 def load_completed_channels(path: str) -> set[str]:
-    file_path = Path(path)
-    if not file_path.exists():
+    p = Path(path)
+    if not p.exists():
         return set()
-    keys: set[str] = set()
-    with file_path.open("r", encoding="utf-8") as f:
-        for line in f:
-            entry = line.strip()
-            if not entry:
-                continue
-            if entry.startswith(("channel:", "playlist:", "video:", "url:")):
-                keys.add(entry)
-            else:
-                # Backward compatibility: normalize legacy raw channel entries
-                keys.add(parse_target(entry).canonical_key)
-    return keys
+    return {
+        e
+        if e.startswith(("channel:", "playlist:", "video:", "url:"))
+        else parse_target(e).canonical_key
+        for ln in p.read_text("utf-8").splitlines()
+        if (e := ln.strip())
+    }
 
 
 def mark_channel_completed(path: str, target: Target) -> None:
@@ -668,691 +338,400 @@ def mark_channel_completed(path: str, target: Target) -> None:
         f.write(target.canonical_key + "\n")
 
 
-# ── Stats, Filters & yt-dlp Hooks ──────────────────────────────────────────────
+@dataclass
+class RunTracker:
+    """Per-target state, yt-dlp logger, and yt-dlp hooks."""
 
+    cfg: AppConfig
+    target: Target
+    stop_event: threading.Event
+    explicit_duration_flags: bool = False
+    emit_output: bool = True
 
-def make_stats() -> dict[str, Any]:
-    return {
-        "downloaded": 0,
-        "planned": 0,
-        "skipped": 0,
-        "errors": 0,
-        "attempt_errors": 0,
-        "bot_blocked": False,
-        "rate_limited": False,
-        "last_error": None,
-        "_consecutive_old": 0,
-        "_counted_ids": set(),
-        "_skipped_ids": set(),
-        "_planned_ids": set(),
-    }
+    saved: int = 0
+    skipped: int = 0
+    errors: int = 0
+    attempt_errors: int = 0
+    bot_blocked: bool = False
+    rate_limited: bool = False
+    date_done: bool = False
+    last_error: str | None = None
+    active_pp_path: str | None = None
 
+    _consecutive_old: int = 0
+    _saved_ids: set[str] = field(default_factory=set)
+    _skipped_ids: set[str] = field(default_factory=set)
+    _progress_shown: bool = False
 
-def is_bot_block_error(msg: str) -> bool:
-    lower = msg.lower()
-    return any(pattern in lower for pattern in BOT_BLOCK_PATTERNS)
+    def __post_init__(self) -> None:
+        apply_dur = self.target.kind != "video" or self.explicit_duration_flags
+        self._min_dur = self.cfg.min_duration if apply_dur else 0
+        self._max_dur = self.cfg.max_duration if apply_dur else 0
+        since = self.cfg.since if self.target.kind != "video" else None
+        self._cutoff = (
+            (datetime.now() - timedelta(days=since)).strftime("%Y%m%d")
+            if since is not None
+            else None
+        )
 
+    def reset_attempt(self) -> None:
+        self.bot_blocked = self.rate_limited = False
+        self.attempt_errors = self._consecutive_old = 0
 
-def is_rate_limit_error(msg: str) -> bool:
-    lower = msg.lower()
-    return any(pattern in lower for pattern in RATE_LIMIT_PATTERNS)
+    def clear_progress(self) -> None:
+        if self._progress_shown:
+            sys.stdout.write("\r\033[K")
+            sys.stdout.flush()
+            self._progress_shown = False
 
+    def emit(self, tag: str, message: str) -> None:
+        if self.emit_output:
+            self.clear_progress()
+            print(f"  [{tag}] {message}")
 
-def should_mark_completed(
-    *,
-    target: Target,
-    success: bool,
-    stats: dict[str, Any],
-    since_days: int | None,
-    dry_run: bool,
-    stopped: bool,
-) -> bool:
-    if target.kind != "channel":
-        return False
-    if not success or dry_run or stopped or since_days is not None:
-        return False
-    if stats["rate_limited"] or stats.get("bot_blocked"):
-        return False
-    # Check final attempt errors so a recovered retry on an archived channel still completes,
-    # while a channel with 0 downloads and unresolved errors is never marked complete.
-    final_errors = stats.get("attempt_errors", stats["errors"])
-    return not (stats["downloaded"] == 0 and final_errors > 0)
-
-
-def make_match_filter(
-    *,
-    min_duration: int,
-    max_duration: int,
-    since_days: int | None,
-    stop_event: threading.Event,
-    stats: dict[str, Any],
-    max_filename_bytes: int = MAX_FILENAME_BYTES,
-    output_ext: str = "opus",
-    date_done_ref: list[bool] | None = None,
-    dry_run: bool = False,
-    ui: DownloadUI | None = None,
-) -> Callable[..., str | None]:
-    """Filter videos by duration and upload date without mutating info['title']."""
-    cutoff_date: str | None = None
-    if since_days is not None:
-        cutoff_date = (datetime.now() - timedelta(days=since_days)).strftime("%Y%m%d")
-
-    def record_skip(info: dict[str, Any], reason: str) -> str:
-        vid = str(info.get("id") or info.get("webpage_url") or id(info))
-        if vid not in stats["_skipped_ids"]:
-            stats["_skipped_ids"].add(vid)
-            stats["skipped"] += 1
-        return reason
-
-    def match_filter(info: dict[str, Any], *, incomplete: bool) -> str | None:
-        if stop_event.is_set():
-            raise DownloadCancelled("Stop requested by user")
-        if stats.get("bot_blocked"):
-            raise DownloadCancelled("YouTube bot verification requested")
-        if stats["rate_limited"]:
-            raise DownloadCancelled("Rate limit detected")
-
-        duration = info.get("duration")
-        if duration is not None:
+    def cleanup_partial_file(self) -> None:
+        if self.active_pp_path and os.path.exists(self.active_pp_path):
+            log.warning(f"  Removing incomplete file: {os.path.basename(self.active_pp_path)}")
             try:
-                dur = float(duration)
-            except (TypeError, ValueError):
-                dur = None
-            if dur is not None:
-                if min_duration > 0 and dur < min_duration:
-                    return record_skip(
-                        info, f"Duration {dur:.0f}s is under {min_duration}s"
-                    )
-                if max_duration > 0 and dur > max_duration:
-                    return record_skip(
-                        info, f"Duration {dur:.0f}s is over {max_duration}s"
-                    )
+                os.remove(self.active_pp_path)
+            except OSError as exc:
+                log.warning(f"  Failed to remove incomplete file {self.active_pp_path}: {exc}")
+        self.active_pp_path = None
 
-        # Evaluate date cutoff only on full metadata so incomplete passes never double-count
-        if cutoff_date is not None and not incomplete:
-            upload_date = info.get("upload_date")
-            if isinstance(upload_date, str) and upload_date < cutoff_date:
-                stats["_consecutive_old"] += 1
-                if stats["_consecutive_old"] >= DATE_CUTOFF_STREAK:
-                    if date_done_ref is not None:
-                        date_done_ref[0] = True
-                    raise DownloadCancelled(
-                        f"Date cutoff reached ({DATE_CUTOFF_STREAK} consecutive old videos)"
-                    )
-                return record_skip(
-                    info, f"Upload date {upload_date} is before cutoff {cutoff_date}"
-                )
-            if isinstance(upload_date, str):
-                stats["_consecutive_old"] = 0
-
-        # Populate byte-safe filename title in a separate key without mutating info["title"]
-        title = info.get("title")
-        if isinstance(title, str):
-            video_id = str(info.get("id") or "")
-            info["syd_title"] = truncate_filename_title(
-                title, video_id, output_ext, max_filename_bytes
-            )
-
-        if dry_run and not incomplete:
-            vid = str(info.get("id") or info.get("webpage_url") or id(info))
-            if vid not in stats["_planned_ids"]:
-                stats["_planned_ids"].add(vid)
-                stats["planned"] += 1
-                display_title = str(info.get("title") or vid)
-                log.info(f"  [dry-run] {display_title}")
-                if ui is not None:
-                    ui.log_event("dry-run", display_title)
-
-        return None
-
-    return match_filter
-
-
-class YtdlpLogger:
-    """Forward yt-dlp messages to file logger, track errors, and detect rate limits."""
-
-    def __init__(
-        self,
-        stats: dict[str, Any],
-        pp_in_progress: dict[str, str | None] | None = None,
-        ui: DownloadUI | None = None,
-    ) -> None:
-        self.stats = stats
-        self.pp_in_progress = pp_in_progress
-        self.ui = ui
+    def classify_error(self, msg: str) -> None:
+        low = msg.lower()
+        if any(p in low for p in BOT_BLOCK_PATTERNS):
+            self.bot_blocked, self.last_error = True, msg
+        elif any(p in low for p in RATE_LIMIT_PATTERNS):
+            self.rate_limited, self.last_error = True, msg
 
     def debug(self, msg: str) -> None:
-        if msg.startswith("[debug]"):
-            return
-        log.debug(msg)
+        if not msg.startswith("[debug]"):
+            log.debug(msg)
 
     def info(self, msg: str) -> None:
         log.info(msg)
 
     def warning(self, msg: str) -> None:
         log.warning(msg)
-        if is_bot_block_error(msg):
-            self.stats["bot_blocked"] = True
-            self.stats["last_error"] = msg
-        elif is_rate_limit_error(msg):
-            self.stats["rate_limited"] = True
-            self.stats["last_error"] = msg
+        self.classify_error(msg)
 
     def error(self, msg: str) -> None:
-        self.stats["errors"] += 1
-        self.stats["attempt_errors"] = self.stats.get("attempt_errors", 0) + 1
-        self.stats["last_error"] = msg
-        if is_bot_block_error(msg):
-            self.stats["bot_blocked"] = True
-        elif is_rate_limit_error(msg):
-            self.stats["rate_limited"] = True
-        if self.pp_in_progress is not None:
-            self.pp_in_progress["path"] = None
+        self.errors += 1
+        self.attempt_errors += 1
+        self.last_error = msg
+        self.classify_error(msg)
+        self.active_pp_path = None
         log.error(msg)
-        if self.ui is not None:
-            self.ui.log_event("error", msg)
+        self.emit("error", msg)
 
+    def _skip(self, vid: str, reason: str) -> str:
+        if vid not in self._skipped_ids:
+            self._skipped_ids.add(vid)
+            self.skipped += 1
+        return reason
 
-def make_progress_hook(
-    pp_in_progress: dict[str, str | None],
-    ui: DownloadUI | None = None,
-) -> Callable[[dict[str, Any]], None]:
-    """Update live UI progress without double-counting errors or premature saves."""
+    def match_filter(self, info: dict[str, Any], *, incomplete: bool) -> str | None:
+        if self.stop_event.is_set():
+            raise DownloadCancelled("Stop requested by user")
+        if self.bot_blocked:
+            raise DownloadCancelled("YouTube bot verification requested")
+        if self.rate_limited:
+            raise DownloadCancelled("Rate limit detected")
 
-    def hook(d: dict[str, Any]) -> None:
-        status = d.get("status")
-        if status == "downloading":
-            # Starting a new download guarantees any previous postprocessing path is stale
-            pp_in_progress["path"] = None
-            if ui is not None:
+        vid = str(info.get("id") or info.get("webpage_url") or id(info))
+        if (raw_dur := info.get("duration")) is not None:
+            try:
+                dur = float(raw_dur)
+            except (TypeError, ValueError):
+                dur = None
+            if dur is not None:
+                if self._min_dur > 0 and dur < self._min_dur:
+                    return self._skip(vid, f"Duration {dur:.0f}s is under {self._min_dur}s")
+                if self._max_dur > 0 and dur > self._max_dur:
+                    return self._skip(vid, f"Duration {dur:.0f}s is over {self._max_dur}s")
+
+        if (
+            self._cutoff is not None
+            and not incomplete
+            and isinstance(up := info.get("upload_date"), str)
+        ):
+            if up < self._cutoff:
+                self._consecutive_old += 1
+                if self._consecutive_old >= DATE_CUTOFF_STREAK:
+                    self.date_done = True
+                    raise DownloadCancelled(f"Date cutoff reached ({DATE_CUTOFF_STREAK} old)")
+                return self._skip(vid, f"Upload date {up} is before {self._cutoff}")
+            self._consecutive_old = 0
+
+        if isinstance(title := info.get("title"), str):
+            info["syd_title"] = truncate_filename_title(
+                title, str(info.get("id") or ""), self.cfg.fmt, self.cfg.max_filename_bytes
+            )
+
+        if self.cfg.dry_run and not incomplete and vid not in self._saved_ids:
+            self._saved_ids.add(vid)
+            self.saved += 1
+            display = str(info.get("title") or vid)
+            log.info(f"  [dry-run] {display}")
+            self.emit("would download", display)
+        return None
+
+    def progress_hook(self, d: dict[str, Any]) -> None:
+        if d.get("status") == "downloading":
+            self.active_pp_path = None
+            if self.emit_output and sys.stdout.isatty():
                 info = d.get("info_dict") or {}
-                title = str(info.get("title") or Path(str(d.get("filename", "video"))).name)
+                raw_title = str(info.get("title") or Path(str(d.get("filename", "video"))).name)
+                title = " ".join(raw_title.split())
+                title = title[:42] + "..." if len(title) > 45 else title
+                dl = float(d.get("downloaded_bytes") or 0)
                 total = d.get("total_bytes") or d.get("total_bytes_estimate")
-                downloaded = d.get("downloaded_bytes") or 0
-                ui.update_download_progress(title, downloaded, total)
-        elif status == "finished" and ui is not None:
-            ui.finish_download_progress()
+                pct = f"{dl / total * 100:5.1f}%" if total else "  ---%"
+                sys.stdout.write(f"\r\033[K  {pct}  {title}")
+                sys.stdout.flush()
+                self._progress_shown = True
+        elif d.get("status") == "finished":
+            self.clear_progress()
 
-    return hook
-
-
-def make_postprocessor_hook(
-    stats: dict[str, Any],
-    pp_in_progress: dict[str, str | None],
-    ui: DownloadUI | None = None,
-) -> Callable[[dict[str, Any]], None]:
-    """Track active postprocessing file for cleanup and count saves only after final MoveFiles."""
-
-    def hook(d: dict[str, Any]) -> None:
-        status = d.get("status")
-        pp_name = d.get("postprocessor")
+    def postprocessor_hook(self, d: dict[str, Any]) -> None:
         info = d.get("info_dict") or {}
         filepath = info.get("filepath") or info.get("_filename") or d.get("filepath")
-
-        if status == "started":
-            pp_in_progress["path"] = str(filepath) if filepath else None
-        elif status == "finished":
-            pp_in_progress["path"] = None
-            # MoveFilesAfterDownloadPP ('MoveFiles') is always yt-dlp's final postprocessor
-            if pp_name != "MoveFiles":
+        if d.get("status") == "started":
+            self.active_pp_path = str(filepath) if filepath else None
+        elif d.get("status") == "finished":
+            self.active_pp_path = None
+            if d.get("postprocessor") != "MoveFiles":
                 return
             vid = str(info.get("id") or filepath or info.get("title") or "")
-            if vid and vid not in stats["_counted_ids"]:
-                stats["_counted_ids"].add(vid)
-                stats["downloaded"] += 1
+            if vid and vid not in self._saved_ids:
+                self._saved_ids.add(vid)
+                self.saved += 1
                 title = str(info.get("title") or (Path(str(filepath)).name if filepath else vid))
                 log.info(f"  [saved] {title}")
-                if ui is not None:
-                    ui.log_event("saved", title)
+                self.emit("saved", title)
 
-    return hook
+    def should_mark_completed(self, *, success: bool) -> bool:
+        blocked = self.cfg.dry_run or self.stop_event.is_set() or self.cfg.since is not None
+        if (
+            self.target.kind != "channel"
+            or not success
+            or blocked
+            or self.rate_limited
+            or self.bot_blocked
+        ):
+            return False
+        return not (self.saved == 0 and self.attempt_errors > 0)
+
+    def classify_outcome(self, *, success: bool) -> str:
+        if self.stop_event.is_set():
+            return "stopped"
+        if self.bot_blocked:
+            return "bot-blocked"
+        if self.rate_limited:
+            return "rate-limited"
+        if not success or (self.saved == 0 and self.attempt_errors > 0):
+            return "failed"
+        if self.saved > 0 and self.attempt_errors > 0:
+            return "partial"
+        return "dry-run" if self.cfg.dry_run else "up to date" if self.date_done else "ok"
 
 
-# ── yt-dlp Options Builder ─────────────────────────────────────────────────────
-
-
-def build_video_format_selector(fmt: str, max_height: int) -> str:
-    h = f"[height<={max_height}]" if max_height > 0 else ""
-    if fmt == "mp4":
-        return (
-            f"bestvideo{h}[ext=mp4]+bestaudio[ext=m4a]/"
-            f"bestvideo{h}+bestaudio/best{h}/best"
-        )
-    if fmt == "webm":
-        return (
-            f"bestvideo{h}[ext=webm]+bestaudio[ext=webm]/"
-            f"bestvideo{h}+bestaudio/best{h}/best"
-        )
-    return f"bestvideo{h}+bestaudio/best{h}/best"
-
-
-def make_ydl_opts(
-    *,
-    cfg: AppConfig,
-    target: Target,
-    stats: dict[str, Any],
-    pp_in_progress: dict[str, str | None],
-    stop_event: threading.Event,
-    date_done_ref: list[bool] | None = None,
-    ui: DownloadUI | None = None,
-    explicit_duration_flags: bool = False,
-) -> dict[str, Any]:
+def make_ydl_opts(tracker: RunTracker) -> dict[str, Any]:
+    cfg = tracker.cfg
     if cfg.mode == "audio":
-        format_selector = "bestaudio/best"
-        postprocessors: list[dict[str, Any]] = [
+        fmt_sel = "bestaudio/best"
+        pps: list[dict[str, Any]] = [
             {"key": "FFmpegExtractAudio", "preferredcodec": cfg.fmt},
             {"key": "FFmpegMetadata", "add_metadata": True},
         ]
     else:
-        format_selector = build_video_format_selector(cfg.fmt, cfg.max_height)
-        postprocessors = [
-            {"key": "FFmpegMetadata", "add_metadata": True},
-        ]
-
-    # For explicit single video URLs, don't reject by default channel duration bounds unless asked
-    apply_duration = target.kind != "video" or explicit_duration_flags
-    min_dur = cfg.min_duration if apply_duration else 0
-    max_dur = cfg.max_duration if apply_duration else 0
+        h = f"[height<={cfg.max_height}]" if cfg.max_height > 0 else ""
+        ext_map = {
+            "mp4": f"bestvideo{h}[ext=mp4]+bestaudio[ext=m4a]/",
+            "webm": f"bestvideo{h}[ext=webm]+bestaudio[ext=webm]/",
+        }
+        fmt_sel = f"{ext_map.get(cfg.fmt, '')}bestvideo{h}+bestaudio/best{h}/best"
+        pps = [{"key": "FFmpegMetadata", "add_metadata": True}]
 
     opts: dict[str, Any] = {
-        "format": format_selector,
-        "postprocessors": postprocessors,
+        "format": fmt_sel,
+        "postprocessors": pps,
         "paths": {"home": cfg.output_dir},
         "outtmpl": os.path.join(
-            "%(uploader,channel|Unknown)s",
-            "%(syd_title,title)s [%(id)s].%(ext)s",
+            "%(uploader,channel|Unknown)s", "%(syd_title,title)s [%(id)s].%(ext)s"
         ),
         "download_archive": cfg.archive_file,
         "socket_timeout": 30,
         "sleep_interval": cfg.sleep_min,
         "max_sleep_interval": cfg.sleep_max,
         "sleep_interval_requests": cfg.sleep_requests,
-        "match_filter": make_match_filter(
-            min_duration=min_dur,
-            max_duration=max_dur,
-            since_days=cfg.since if target.kind != "video" else None,
-            stop_event=stop_event,
-            stats=stats,
-            max_filename_bytes=cfg.max_filename_bytes,
-            output_ext=cfg.fmt,
-            date_done_ref=date_done_ref,
-            dry_run=cfg.dry_run,
-            ui=ui,
-        ),
+        "match_filter": tracker.match_filter,
         "ignoreerrors": True,
+        "lazy_playlist": True,
         "windowsfilenames": True,
-        "logger": YtdlpLogger(stats, pp_in_progress=pp_in_progress, ui=ui),
-        "progress_hooks": [make_progress_hook(pp_in_progress, ui=ui)],
-        "postprocessor_hooks": [make_postprocessor_hook(stats, pp_in_progress, ui=ui)],
+        "logger": tracker,
+        "progress_hooks": [tracker.progress_hook],
+        "postprocessor_hooks": [tracker.postprocessor_hook],
         "noprogress": True,
         "quiet": True,
         "no_warnings": False,
     }
-
     if cfg.mode == "video":
         opts["merge_output_format"] = cfg.fmt
     if cfg.rate_limit > 0:
         opts["ratelimit"] = cfg.rate_limit
-    if cfg.cookiefile is not None:
+    if cfg.cookiefile:
         opts["cookiefile"] = cfg.cookiefile
-    if cfg.browser is not None:
+    if cfg.browser:
         opts["cookiesfrombrowser"] = (cfg.browser,)
     if cfg.subtitles:
-        langs = [lang.strip() for lang in cfg.sub_langs.split(",") if lang.strip()]
-        opts["writesubtitles"] = True
-        opts["writeautomaticsub"] = True
-        opts["subtitleslangs"] = langs or ["en"]
-        opts["subtitlesformat"] = "vtt/best"
+        langs = [s.strip() for s in cfg.sub_langs.split(",") if s.strip()] or ["en"]
+        opts.update(
+            writesubtitles=True,
+            writeautomaticsub=True,
+            subtitleslangs=langs,
+            subtitlesformat="vtt/best",
+        )
     if cfg.metadata:
         opts["writeinfojson"] = True
     if cfg.dry_run:
-        # simulate=True reads download_archive to skip existing IDs without writing to it
         opts["simulate"] = True
-
     return opts
 
 
-# ── Rich Terminal UI ───────────────────────────────────────────────────────────
-
-
-class DownloadUI:
-    def __init__(self, console: Console | None = None) -> None:
-        self.console = console or Console()
-        self.progress = Progress(
-            SpinnerColumn(),
-            TextColumn("[bold cyan]{task.description}"),
-            BarColumn(bar_width=28),
-            TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
-            DownloadColumn(),
-            TransferSpeedColumn(),
-            TimeRemainingColumn(),
-            console=self.console,
-            transient=True,
-        )
-        self._dl_task: TaskID | None = None
-        self._active = False
-
-    def __enter__(self) -> DownloadUI:
-        self.progress.start()
-        self._active = True
-        return self
-
-    def __exit__(self, *args: object) -> None:
-        self.finish_download_progress()
-        self.progress.stop()
-        self._active = False
-
-    def print(self, message: str) -> None:
-        target = self.progress.console if self._active else self.console
-        target.print(message)
-
-    def print_header(self, cfg: AppConfig, total_targets: int, completed_count: int) -> None:
-        flags: list[str] = [
-            f"mode={cfg.mode}",
-            f"format={cfg.fmt}",
-            f"out={cfg.output_dir}",
-        ]
-        if cfg.mode == "video" and cfg.max_height > 0:
-            flags.append(f"max={cfg.max_height}p")
-        if cfg.since is not None:
-            flags.append(f"since={cfg.since}d")
-        if cfg.subtitles:
-            flags.append(f"subs={cfg.sub_langs}")
-        if cfg.metadata:
-            flags.append("metadata")
-        if cfg.dry_run:
-            flags.append("DRY-RUN")
-
-        self.print(
-            f"[bold]Simple YouTube Downloader[/bold]  "
-            f"[dim]{escape(' · '.join(flags))}[/dim]"
-        )
-        self.print(
-            f"Targets: [bold]{total_targets}[/bold]  "
-            f"[dim]({completed_count} completed channels cached)[/dim]\n"
-        )
-
-    def update_download_progress(
-        self, title: str, downloaded: int, total: int | None
-    ) -> None:
-        short_title = title if len(title) <= 42 else f"{title[:39]}..."
-        safe_desc = escape(short_title)
-        if self._dl_task is None:
-            self._dl_task = self.progress.add_task(safe_desc, total=total, completed=downloaded)
-        else:
-            self.progress.update(
-                self._dl_task,
-                description=safe_desc,
-                total=total,
-                completed=downloaded,
-            )
-
-    def finish_download_progress(self) -> None:
-        if self._dl_task is not None:
-            self.progress.remove_task(self._dl_task)
-            self._dl_task = None
-
-    def log_event(self, kind: str, message: str) -> None:
-        safe_msg = escape(message)
-        if kind == "saved":
-            self.print(f"  [green]\\[saved][/green] {safe_msg}")
-        elif kind == "dry-run":
-            self.print(f"  [cyan]\\[would download][/cyan] {safe_msg}")
-        elif kind == "warning":
-            self.print(f"  [yellow]\\[warn][/yellow] {safe_msg}")
-        elif kind == "error":
-            self.print(f"  [red]\\[error][/red] {safe_msg}")
-        else:
-            self.print(f"  {safe_msg}")
-
-    def print_summary(
-        self,
-        rows: list[dict[str, Any]],
-        dry_run: bool,
-        stopped: bool,
-        log_file: str,
-        hints: Sequence[str] = (),
-    ) -> None:
-        table = Table(title="Run Summary", show_lines=False)
-        table.add_column("Target", style="bold", overflow="fold")
-        table.add_column("Type", style="dim")
-        table.add_column("Planned" if dry_run else "Saved", justify="right", style="green")
-        table.add_column("Skipped", justify="right", style="cyan")
-        table.add_column("Errors", justify="right", style="red")
-        table.add_column("Status")
-
-        total_saved = 0
-        total_skipped = 0
-        total_errors = 0
-        outcomes: set[str] = set()
-        for row in rows:
-            saved_val = row["planned"] if dry_run else row["downloaded"]
-            total_saved += saved_val
-            total_skipped += row["skipped"]
-            total_errors += row["errors"]
-            if "outcome" in row:
-                outcomes.add(str(row["outcome"]))
-            table.add_row(
-                escape(str(row["target"])),
-                escape(str(row["kind"])),
-                str(saved_val),
-                str(row["skipped"]),
-                str(row["errors"]),
-                row["status"],
-            )
-
-        if stopped:
-            total_status = "[yellow]stopped[/yellow]"
-        elif outcomes & {"failed", "bot-blocked", "rate-limited"}:
-            total_status = "[red]failed[/red]"
-        elif "partial" in outcomes:
-            total_status = "[yellow]partial[/yellow]"
-        else:
-            total_status = "[green]done[/green]"
-
-        table.add_section()
-        table.add_row(
-            "Total",
-            "",
-            str(total_saved),
-            str(total_skipped),
-            str(total_errors),
-            total_status,
-        )
-        self.console.print()
-        self.console.print(table)
-        if stopped:
-            self.console.print(
-                "[yellow]Stopped early. Re-run to continue where you left off.[/yellow]"
-            )
-        for hint in hints:
-            self.console.print(f"[yellow]Hint:[/yellow] {escape(hint)}")
-        self.console.print(f"[dim]Detailed log: {escape(log_file)}[/dim]")
-
-
-def classify_target_outcome(
-    *,
-    success: bool,
-    stats: dict[str, Any],
-    dry_run: bool,
-    stopped: bool,
-    date_done: bool,
-) -> tuple[str, str]:
-    """Return (outcome_key, rich_status_markup) for a processed target."""
-    saved_count = stats["planned"] if dry_run else stats["downloaded"]
-    final_errors = stats.get("attempt_errors", stats["errors"])
-
-    if stopped:
-        return "stopped", "[yellow]stopped[/yellow]"
-    if stats.get("bot_blocked"):
-        return "bot-blocked", "[red]bot-blocked[/red]"
-    if stats["rate_limited"]:
-        return "rate-limited", "[red]rate-limited[/red]"
-    if not success or (saved_count == 0 and final_errors > 0):
-        return "failed", "[red]failed[/red]"
-    if saved_count > 0 and final_errors > 0:
-        return "partial", "[yellow]partial[/yellow]"
-    if dry_run:
-        return "dry-run", "[cyan]dry-run[/cyan]"
-    if date_done:
-        return "up to date", "[green]up to date[/green]"
-    return "ok", "[green]ok[/green]"
-
-
-def build_summary_hints(rows: Sequence[dict[str, Any]], *, has_cookies: bool) -> list[str]:
-    """Build deduplicated, actionable post-run hints based on row outcomes."""
-    hints: list[str] = []
-    outcomes = {str(row.get("outcome", "")) for row in rows}
-
-    if "bot-blocked" in outcomes:
-        if has_cookies:
-            hints.append(
-                "YouTube rejected your cookies. "
-                "Re-export cookies.txt or refresh your browser login."
-            )
-        else:
-            hints.append(
-                "YouTube triggered bot verification. "
-                "Re-run with --browser firefox or --cookies cookies.txt."
-            )
-
-    if "rate-limited" in outcomes:
-        hints.append(
-            "YouTube throttled requests. "
-            "Try higher sleep_min/sleep_max or a lower rate_limit, then re-run."
-        )
-
-    seen_errors: set[str] = set()
-    for row in rows:
-        if row.get("outcome") != "failed":
-            continue
-        raw_err = row.get("last_error")
-        if not isinstance(raw_err, str) or not raw_err.strip():
-            continue
-        compact = " ".join(raw_err.split())
-        if len(compact) > 120:
-            compact = f"{compact[:117]}..."
-        if compact in seen_errors:
-            continue
-        seen_errors.add(compact)
-        hints.append(f"{row['target']}: {compact}")
-        if len(seen_errors) >= 2:
-            break
-
-    return hints
-
-
-# ── Download Execution & Retries ───────────────────────────────────────────────
-
-
-def cleanup_partial_file(pp_in_progress: dict[str, str | None]) -> None:
-    path = pp_in_progress.get("path")
-    if path and os.path.exists(path):
-        log.warning(f"  Removing incomplete file: {os.path.basename(path)}")
-        try:
-            os.remove(path)
-        except OSError as exc:
-            log.warning(f"  Failed to remove incomplete file {path}: {exc}")
-    pp_in_progress["path"] = None
-
-
-def download_target_with_retry(
-    *,
-    url: str,
-    ydl_opts: dict[str, Any],
-    stats: dict[str, Any],
-    pp_in_progress: dict[str, str | None],
-    stop_event: threading.Event,
-    max_retries: int,
-    retry_wait: int,
-    date_done_ref: list[bool] | None = None,
-    ui: DownloadUI | None = None,
-) -> bool:
+def download_target_with_retry(tracker: RunTracker, ydl_opts: dict[str, Any]) -> bool:
     """Download a target with exponential backoff on exceptions or rate-limit errors."""
+    max_retries, retry_wait = tracker.cfg.max_retries, tracker.cfg.retry_wait
     for attempt in range(1, max_retries + 1):
-        stats["bot_blocked"] = False
-        stats["rate_limited"] = False
-        stats["attempt_errors"] = 0
-        stats["_consecutive_old"] = 0
+        tracker.reset_attempt()
+        retry_reason: str | None = None
         try:
             with yt_dlp.YoutubeDL(cast(Any, ydl_opts)) as ydl:
-                ydl.download([url])
+                ydl.download([tracker.target.url])
         except DownloadCancelled:
-            if date_done_ref is not None and date_done_ref[0]:
-                log.info(
-                    f"  Date cutoff reached ({DATE_CUTOFF_STREAK} consecutive old videos)."
-                )
+            if tracker.date_done:
+                log.info(f"  Date cutoff reached ({DATE_CUTOFF_STREAK} consecutive old videos).")
                 return True
-            if stop_event.is_set():
-                cleanup_partial_file(pp_in_progress)
+            if tracker.stop_event.is_set():
+                tracker.cleanup_partial_file()
                 return False
-            if stats["bot_blocked"]:
+            if tracker.bot_blocked:
                 log.error("  Aborted: YouTube requested bot verification.")
                 return False
-            if not stats["rate_limited"]:
+            if not tracker.rate_limited:
                 return True
         except Exception as exc:
-            stats["errors"] += 1
-            stats["attempt_errors"] += 1
-            stats["last_error"] = str(exc)
-            if is_bot_block_error(str(exc)):
-                stats["bot_blocked"] = True
-            elif is_rate_limit_error(str(exc)):
-                stats["rate_limited"] = True
-            if stats["bot_blocked"]:
-                log.error("  Aborted: YouTube requested bot verification.")
-                return False
-            log.warning(f"  Attempt {attempt}/{max_retries} raised error: {exc}")
-            if attempt < max_retries:
-                wait = min(retry_wait * (2 ** (attempt - 1)), MAX_RETRY_WAIT)
-                msg = f"Attempt {attempt}/{max_retries} failed; retrying in {wait}s..."
-                log.warning(f"  {msg}")
-                if ui is not None:
-                    ui.log_event("warning", msg)
-                if stop_event.wait(wait):
-                    return False
-                continue
-            log.error(f"  All {max_retries} attempts failed: {exc}")
-            return False
+            tracker.errors += 1
+            tracker.attempt_errors += 1
+            tracker.last_error = str(exc)
+            tracker.classify_error(str(exc))
+            if not tracker.bot_blocked:
+                log.warning(f"  Attempt {attempt}/{max_retries} raised error: {exc}")
+                retry_reason = f"Attempt {attempt}/{max_retries} failed"
 
-        if stats["bot_blocked"]:
+        if tracker.bot_blocked:
             log.error("  Aborted: YouTube requested bot verification.")
             return False
-
-        if stats["rate_limited"]:
-            if attempt < max_retries:
-                wait = min(retry_wait * (2 ** (attempt - 1)), MAX_RETRY_WAIT)
-                msg = (
-                    f"Rate limit hit (attempt {attempt}/{max_retries}); "
-                    f"backing off {wait}s..."
-                )
-                log.warning(f"  {msg}")
-                if ui is not None:
-                    ui.log_event("warning", msg)
-                if stop_event.wait(wait):
-                    return False
-                continue
-            log.error(f"  Aborted after {max_retries} attempts due to rate limit.")
-            return False
-
-        return True
-
+        if tracker.rate_limited and retry_reason is None:
+            retry_reason = f"Rate limit hit (attempt {attempt}/{max_retries})"
+        if retry_reason is None:
+            return True
+        if attempt < max_retries:
+            wait = min(retry_wait * (2 ** (attempt - 1)), MAX_RETRY_WAIT)
+            msg = f"{retry_reason}; retrying in {wait}s..."
+            log.warning(f"  {msg}")
+            tracker.emit("warn", msg)
+            if tracker.stop_event.wait(wait):
+                return False
+            continue
+        log.error(f"  Aborted after {max_retries} attempts ({retry_reason}).")
+        return False
     return False
 
 
-# ── Signal Handling & Main Entry Point ─────────────────────────────────────────
+def build_summary_hints(rows: Sequence[SummaryRow], *, has_cookies: bool) -> list[str]:
+    hints: list[str] = []
+    outcomes = {r.outcome for r in rows}
+    if "bot-blocked" in outcomes:
+        hints.append(
+            "YouTube rejected your cookies. Re-export cookies.txt or refresh your browser login."
+            if has_cookies
+            else "YouTube triggered bot verification. "
+            "Re-run with --browser firefox or --cookies cookies.txt."
+        )
+    if "rate-limited" in outcomes:
+        hints.append(
+            "YouTube throttled requests. Try higher sleep_min/sleep_max or lower rate_limit."
+        )
+    seen: set[str] = set()
+    for r in rows:
+        if r.outcome == "failed" and r.last_error and r.last_error.strip():
+            text = " ".join(r.last_error.split())
+            text = f"{text[:117]}..." if len(text) > 120 else text
+            if text not in seen:
+                seen.add(text)
+                hints.append(f"{r.target}: {text}")
+                if len(seen) >= 2:
+                    break
+    return hints
+
+
+def print_summary(
+    rows: Sequence[SummaryRow],
+    *,
+    dry_run: bool,
+    stopped: bool,
+    log_file: str,
+    hints: Sequence[str] = (),
+) -> None:
+    headers = ("Target", "Type", "Planned" if dry_run else "Saved", "Skipped", "Errors", "Status")
+    outs = {r.outcome for r in rows}
+    status = (
+        "stopped"
+        if stopped
+        else "failed"
+        if outs & {"failed", "bot-blocked", "rate-limited"}
+        else "partial"
+        if "partial" in outs
+        else "done"
+    )
+    body = [
+        (r.target, r.kind, str(r.saved), str(r.skipped), str(r.errors), r.outcome) for r in rows
+    ]
+    tot = (
+        "Total",
+        "",
+        str(sum(r.saved for r in rows)),
+        str(sum(r.skipped for r in rows)),
+        str(sum(r.errors for r in rows)),
+        status,
+    )
+    w = [max(len(x[i]) for x in (headers, *body, tot)) for i in range(6)]
+    fmt_str = f"{{:<{w[0]}}}  {{:<{w[1]}}}  {{:>{w[2]}}}  {{:>{w[3]}}}  {{:>{w[4]}}}  {{}}"
+    sep = "-" * (sum(w) + 10)
+    print(
+        "\nRun Summary",
+        fmt_str.format(*headers),
+        sep,
+        *(fmt_str.format(*r) for r in body),
+        sep,
+        fmt_str.format(*tot),
+        sep="\n",
+    )
+    if stopped:
+        print("Stopped early. Re-run to continue where you left off.")
+    for hint in hints:
+        print(f"Hint: {hint}")
+    print(f"Detailed log: {log_file}")
 
 
 def install_signal_handlers(stop_event: threading.Event) -> Any:
-    """Install signal-safe double-Ctrl+C handler and return the previous handler."""
-
     def handle_sigint(_sig: int, _frame: object) -> None:
         if not stop_event.is_set():
             stop_event.set()
             os.write(
-                2,
-                b"\nStop requested - finishing current item. "
-                b"Press Ctrl+C again to abort now.\n",
+                2, b"\nStop requested - finishing current item. Press Ctrl+C again to abort.\n"
             )
         else:
             os.write(2, b"\nSecond Ctrl+C received - force aborting.\n")
@@ -1362,177 +741,97 @@ def install_signal_handlers(stop_event: threading.Event) -> Any:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    console = Console()
-    startup_warnings: list[str] = []
-    cfg, explicit_duration_flags = resolve_config(argv, warn_fn=startup_warnings.append)
-
+    startup_warns: list[str] = []
+    cfg, explicit_dur = resolve_config(argv, warn_fn=startup_warns.append)
     errors, warnings = run_preflight_checks(cfg)
-    warnings = startup_warnings + warnings
-
-    for warn in warnings:
-        console.print(f"[yellow]Warning:[/yellow] {escape(warn)}")
+    warnings = startup_warns + warnings
+    for w in warnings:
+        print(f"Warning: {w}")
     if errors:
-        for err in errors:
-            console.print(f"[red]Error:[/red] {escape(err)}")
+        for e in errors:
+            print(f"Error: {e}")
         return 1
 
     configure_file_logging(cfg.log_file)
-    for warn in warnings:
-        log.warning(warn)
-
-    if cfg.targets:
-        raw_targets = cfg.targets
-    else:
-        try:
-            raw_targets = load_targets_from_file(cfg.channels_file)
-        except FileNotFoundError as exc:
-            console.print(f"[red]Error:[/red] {escape(str(exc))}")
-            return 1
-
+    for w in warnings:
+        log.warning(w)
+    try:
+        raw_targets = cfg.targets or load_targets_from_file(cfg.channels_file)
+    except FileNotFoundError as exc:
+        print(f"Error: {exc}")
+        return 1
     if not raw_targets:
-        console.print(
-            "[yellow]No targets found.[/yellow] "
-            f"Pass URLs/@handles on the CLI or add them to {escape(cfg.channels_file)}."
-        )
+        print(f"No targets found. Pass URLs/@handles or add them to {cfg.channels_file}.")
         return 0
 
     targets = [parse_target(raw) for raw in raw_targets]
     completed = load_completed_channels(cfg.completed_file)
-    stop_event = threading.Event()
-    active_pp: dict[str, str | None] = {"path": None}
-    summary_rows: list[dict[str, Any]] = []
-    any_failed = False
+    stop_event, rows, active = threading.Event(), [], None
+    flags = [
+        f"mode={cfg.mode}",
+        f"format={cfg.fmt}",
+        f"out={cfg.output_dir}",
+        *(["max=" + f"{cfg.max_height}p"] if cfg.mode == "video" and cfg.max_height > 0 else []),
+        *([f"since={cfg.since}d"] if cfg.since is not None else []),
+        *([f"subs={cfg.sub_langs}"] if cfg.subtitles else []),
+        *(["metadata"] if cfg.metadata else []),
+        *(["DRY-RUN"] if cfg.dry_run else []),
+    ]
+    print(f"Simple YouTube Downloader  {' · '.join(flags)}")
+    print(f"Targets: {len(targets)}  ({len(completed)} completed channels cached)\n")
+    log.info(f"Starting run — {len(targets)} target(s), {' '.join(flags)}")
 
-    ui = DownloadUI(console=console)
     prev_sigint = install_signal_handlers(stop_event)
-
-    log.info(
-        f"Starting run — {len(targets)} target(s), mode={cfg.mode}, format={cfg.fmt}, "
-        f"since={cfg.since}, dry_run={cfg.dry_run}"
-    )
-
     try:
-        with ui:
-            ui.print_header(cfg, len(targets), len(completed))
+        for idx, target in enumerate(targets, start=1):
+            if stop_event.is_set():
+                break
+            if (
+                target.kind == "channel"
+                and cfg.since is None
+                and not cfg.dry_run
+                and target.canonical_key in completed
+            ):
+                msg = f"[{idx}/{len(targets)}] Skipping (already completed): {target.raw}"
+                log.info(msg)
+                print(msg)
+                rows.append(SummaryRow(target.raw, target.kind, 0, 0, 0, "cached"))
+                continue
 
-            for idx, target in enumerate(targets, start=1):
-                if stop_event.is_set():
-                    break
-
-                # Only skip completed channels on full (non-incremental, non-dry-run) runs
-                if (
-                    target.kind == "channel"
-                    and cfg.since is None
-                    and not cfg.dry_run
-                    and target.canonical_key in completed
-                ):
-                    msg = f"[{idx}/{len(targets)}] Skipping (already completed): {target.raw}"
-                    log.info(msg)
-                    ui.print(f"[dim]{escape(msg)}[/dim]")
-                    summary_rows.append(
-                        {
-                            "target": target.raw,
-                            "kind": target.kind,
-                            "downloaded": 0,
-                            "planned": 0,
-                            "skipped": 0,
-                            "errors": 0,
-                            "outcome": "cached",
-                            "status": "[dim]cached[/dim]",
-                            "last_error": None,
-                        }
-                    )
-                    continue
-
-                log.info(f"[{idx}/{len(targets)}] Processing ({target.kind}): {target.url}")
-                ui.print(
-                    f"[bold]\\[{idx}/{len(targets)}][/bold] "
-                    f"{escape(target.raw)} [dim]({target.kind})[/dim]"
+            log.info(f"[{idx}/{len(targets)}] Processing ({target.kind}): {target.url}")
+            print(f"[{idx}/{len(targets)}] {target.raw} ({target.kind})")
+            active = RunTracker(cfg, target, stop_event, explicit_duration_flags=explicit_dur)
+            success = download_target_with_retry(active, make_ydl_opts(active))
+            active.clear_progress()
+            if active.should_mark_completed(success=success):
+                mark_channel_completed(cfg.completed_file, target)
+                completed.add(target.canonical_key)
+                log.info(f"  Channel marked complete: {target.canonical_key}")
+            rows.append(
+                SummaryRow(
+                    target.raw,
+                    target.kind,
+                    active.saved,
+                    active.skipped,
+                    active.errors,
+                    active.classify_outcome(success=success),
+                    active.last_error,
                 )
-
-                stats = make_stats()
-                date_done_ref = [False]
-                active_pp["path"] = None
-
-                ydl_opts = make_ydl_opts(
-                    cfg=cfg,
-                    target=target,
-                    stats=stats,
-                    pp_in_progress=active_pp,
-                    stop_event=stop_event,
-                    date_done_ref=date_done_ref,
-                    ui=ui,
-                    explicit_duration_flags=explicit_duration_flags,
-                )
-
-                success = download_target_with_retry(
-                    url=target.url,
-                    ydl_opts=ydl_opts,
-                    stats=stats,
-                    pp_in_progress=active_pp,
-                    stop_event=stop_event,
-                    max_retries=cfg.max_retries,
-                    retry_wait=cfg.retry_wait,
-                    date_done_ref=date_done_ref,
-                    ui=ui,
-                )
-                ui.finish_download_progress()
-
-                marked = should_mark_completed(
-                    target=target,
-                    success=success,
-                    stats=stats,
-                    since_days=cfg.since,
-                    dry_run=cfg.dry_run,
-                    stopped=stop_event.is_set(),
-                )
-                if marked:
-                    mark_channel_completed(cfg.completed_file, target)
-                    completed.add(target.canonical_key)
-                    log.info(f"  Channel marked complete: {target.canonical_key}")
-
-                outcome, status_label = classify_target_outcome(
-                    success=success,
-                    stats=stats,
-                    dry_run=cfg.dry_run,
-                    stopped=stop_event.is_set(),
-                    date_done=date_done_ref[0],
-                )
-                if outcome in {"failed", "bot-blocked", "rate-limited"}:
-                    any_failed = True
-
-                summary_rows.append(
-                    {
-                        "target": target.raw,
-                        "kind": target.kind,
-                        "downloaded": stats["downloaded"],
-                        "planned": stats["planned"],
-                        "skipped": stats["skipped"],
-                        "errors": stats["errors"],
-                        "outcome": outcome,
-                        "status": status_label,
-                        "last_error": stats["last_error"],
-                    }
-                )
+            )
     except KeyboardInterrupt:
-        cleanup_partial_file(active_pp)
-        console.print("\n[red]Aborted immediately.[/red]")
+        if active is not None:
+            active.clear_progress()
+            active.cleanup_partial_file()
+        print("\nAborted immediately.")
         return 130
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
 
-    hints = build_summary_hints(
-        summary_rows,
-        has_cookies=bool(cfg.browser or cfg.cookiefile),
+    hints = build_summary_hints(rows, has_cookies=bool(cfg.browser or cfg.cookiefile))
+    print_summary(
+        rows, dry_run=cfg.dry_run, stopped=stop_event.is_set(), log_file=cfg.log_file, hints=hints
     )
-    ui.print_summary(
-        summary_rows,
-        dry_run=cfg.dry_run,
-        stopped=stop_event.is_set(),
-        log_file=cfg.log_file,
-        hints=hints,
-    )
-    return 1 if any_failed else 0
+    return 1 if any(r.outcome in {"failed", "bot-blocked", "rate-limited"} for r in rows) else 0
 
 
 if __name__ == "__main__":

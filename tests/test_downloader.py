@@ -2,31 +2,72 @@ from __future__ import annotations
 
 import signal
 import threading
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 import yt_dlp
-from rich.console import Console
 from yt_dlp.utils import DownloadCancelled
 
 import downloader as dl
 
 
+def make_fake_ydl(on_download: Callable[[dict[str, Any], list[str]], None]) -> type[Any]:
+    class FakeYDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self.opts = opts
+
+        def __enter__(self) -> FakeYDL:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def download(self, urls: list[str]) -> None:
+            on_download(self.opts, urls)
+
+    return FakeYDL
+
+
+def move_files_event(vid: str = "v1", title: str = "Demo") -> dict[str, Any]:
+    return {
+        "status": "finished",
+        "postprocessor": "MoveFiles",
+        "info_dict": {"id": vid, "title": title},
+    }
+
+
+def make_tracker(
+    raw: str = "@test",
+    stop: threading.Event | None = None,
+    *,
+    explicit_dur: bool = False,
+    **cfg_overrides: Any,
+) -> dl.RunTracker:
+    return dl.RunTracker(
+        dl.AppConfig(**cfg_overrides),
+        dl.parse_target(raw),
+        stop or threading.Event(),
+        explicit_duration_flags=explicit_dur,
+        emit_output=False,
+    )
+
+
 class TestTargetNormalization:
     @pytest.mark.parametrize(
-        ("raw", "expected_kind", "expected_url"),
+        ("raw", "kind", "url"),
         [
             ("@LinusTechTips", "channel", "https://www.youtube.com/@LinusTechTips/videos"),
             ("LinusTechTips", "channel", "https://www.youtube.com/@LinusTechTips/videos"),
             (
-                "https://www.youtube.com/@mkbhd?si=abc123",
+                "https://www.youtube.com/@mkbhd?si=abc",
                 "channel",
                 "https://www.youtube.com/@mkbhd/videos",
             ),
             (
-                "https://www.youtube.com/@mkbhd/featured?si=abc",
+                "https://www.youtube.com/@mkbhd/featured?si=a",
                 "channel",
                 "https://www.youtube.com/@mkbhd/videos",
             ),
@@ -35,51 +76,36 @@ class TestTargetNormalization:
                 "channel",
                 "https://www.youtube.com/@mkbhd/videos",
             ),
+            ("youtube.com/@mkbhd", "channel", "https://www.youtube.com/@mkbhd/videos"),
             (
-                "youtube.com/@mkbhd",
-                "channel",
-                "https://www.youtube.com/@mkbhd/videos",
-            ),
-            (
-                "https://www.youtube.com/@mkbhd/streams?si=xyz",
+                "https://www.youtube.com/@mkbhd/streams?si=x",
                 "channel",
                 "https://www.youtube.com/@mkbhd/streams",
             ),
             (
-                "https://www.youtube.com/channel/UCBJycsmduvYEL83R_U4JriQ",
+                "https://www.youtube.com/channel/UC123",
                 "channel",
-                "https://www.youtube.com/channel/UCBJycsmduvYEL83R_U4JriQ/videos",
+                "https://www.youtube.com/channel/UC123/videos",
             ),
             (
-                "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s",
+                "https://www.youtube.com/watch?v=abc&t=42s",
                 "video",
-                "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s",
+                "https://www.youtube.com/watch?v=abc&t=42s",
             ),
+            ("youtu.be/abc?si=tok", "video", "https://youtu.be/abc?si=tok"),
+            ("https://www.youtube.com/shorts/abc", "video", "https://www.youtube.com/shorts/abc"),
             (
-                "youtu.be/dQw4w9WgXcQ?si=sharetoken",
-                "video",
-                "https://youtu.be/dQw4w9WgXcQ?si=sharetoken",
-            ),
-            (
-                "https://www.youtube.com/shorts/abc123XYZ",
-                "video",
-                "https://www.youtube.com/shorts/abc123XYZ",
-            ),
-            (
-                "https://www.youtube.com/playlist?list=PL12345",
+                "https://www.youtube.com/playlist?list=PL1",
                 "playlist",
-                "https://www.youtube.com/playlist?list=PL12345",
+                "https://www.youtube.com/playlist?list=PL1",
             ),
         ],
     )
-    def test_classify_and_normalize(
-        self, raw: str, expected_kind: str, expected_url: str
-    ) -> None:
-        target = dl.parse_target(raw)
-        assert target.kind == expected_kind
-        assert target.url == expected_url
+    def test_classify_and_normalize(self, raw: str, kind: str, url: str) -> None:
+        t = dl.parse_target(raw)
+        assert (t.kind, t.url) == (kind, url)
 
-    def test_channel_canonical_key_deduplicates_variants(self) -> None:
+    def test_canonical_keys_and_legacy_completed_file(self, tmp_path: Path) -> None:
         variants = [
             "@mkbhd",
             "mkbhd",
@@ -89,495 +115,211 @@ class TestTargetNormalization:
             "https://www.youtube.com/@MKBHD/videos?si=foo",
             "http://youtube.com/@mkbhd/",
         ]
-        keys = {dl.parse_target(v).canonical_key for v in variants}
-        assert len(keys) == 1
+        assert len({dl.parse_target(v).canonical_key for v in variants}) == 1
+        k_vid = dl.parse_target("https://www.youtube.com/@mkbhd/videos").canonical_key
+        k_str = dl.parse_target("https://www.youtube.com/@mkbhd/streams").canonical_key
+        assert k_vid != k_str
 
-    def test_different_tabs_have_distinct_keys(self) -> None:
-        videos = dl.parse_target("https://www.youtube.com/@mkbhd/videos")
-        streams = dl.parse_target("https://www.youtube.com/@mkbhd/streams")
-        assert videos.canonical_key != streams.canonical_key
-
-    def test_legacy_completed_channels_backward_compatible(self, tmp_path: Path) -> None:
-        completed_file = tmp_path / "completed_channels.txt"
-        completed_file.write_text(
-            "@mkbhd\nhttps://www.youtube.com/@LinusTechTips\n",
-            encoding="utf-8",
-        )
-        loaded = dl.load_completed_channels(str(completed_file))
-        assert len(loaded) == 2
-        assert dl.parse_target("https://www.youtube.com/@MKBHD/videos").canonical_key in loaded
-        assert dl.parse_target("LinusTechTips").canonical_key in loaded
+        completed = tmp_path / "completed_channels.txt"
+        completed.write_text("@mkbhd\nhttps://www.youtube.com/@LinusTechTips\n", encoding="utf-8")
+        loaded = dl.load_completed_channels(str(completed))
+        assert loaded == {k_vid, dl.parse_target("LinusTechTips").canonical_key}
 
 
-class TestMatchFilter:
-    def test_filters_duration_on_incomplete_pass_and_does_not_mutate_title(self) -> None:
-        stop_event = threading.Event()
-        stats = dl.make_stats()
-        mf = dl.make_match_filter(
-            min_duration=120,
-            max_duration=5400,
-            since_days=None,
-            stop_event=stop_event,
-            stats=stats,
-        )
-
+class TestTrackerFiltersAndHooks:
+    def test_duration_filter_preserves_title_and_populates_syd_title(self) -> None:
+        t = make_tracker(min_duration=120, max_duration=5400)
         long_title = "ทดสอบภาษาไทยยาวมาก " * 20
-        short_info: dict[str, Any] = {"id": "vid1", "title": long_title, "duration": 45}
-        reason = mf(short_info, incomplete=True)
-        assert reason is not None
-        assert "under 120s" in reason
+
+        short_info: dict[str, Any] = {"id": "v1", "title": long_title, "duration": 45}
+        assert "under 120s" in (t.match_filter(short_info, incomplete=True) or "")
         assert short_info["title"] == long_title
-        assert stats["skipped"] == 1
 
-        too_long_info: dict[str, Any] = {"id": "vid2", "title": long_title, "duration": 7200}
-        reason = mf(too_long_info, incomplete=True)
-        assert reason is not None
-        assert "over 5400s" in reason
-        assert stats["skipped"] == 2
+        long_info: dict[str, Any] = {"id": "v2", "title": long_title, "duration": 7200}
+        assert "over 5400s" in (t.match_filter(long_info, incomplete=True) or "")
 
-        ok_info: dict[str, Any] = {"id": "vid3", "title": long_title, "duration": 300}
-        assert mf(ok_info, incomplete=True) is None
-        assert mf(ok_info, incomplete=False) is None
-        assert ok_info["title"] == long_title
-        assert "syd_title" in ok_info
-        assert stats["skipped"] == 2
+        ok_info: dict[str, Any] = {"id": "v3", "title": long_title, "duration": 300}
+        assert t.match_filter(ok_info, incomplete=True) is None
+        assert t.match_filter(ok_info, incomplete=False) is None
+        assert ok_info["title"] == long_title and "syd_title" in ok_info and t.skipped == 2
 
-    def test_date_cutoff_ignores_incomplete_and_stops_after_streak(self) -> None:
-        stop_event = threading.Event()
-        stats = dl.make_stats()
-        date_done = [False]
-        mf = dl.make_match_filter(
-            min_duration=0,
-            max_duration=0,
-            since_days=7,
-            stop_event=stop_event,
-            stats=stats,
-            date_done_ref=date_done,
-        )
+    def test_date_cutoff_ignores_incomplete_resets_and_stops_on_streak(self) -> None:
+        t = make_tracker(min_duration=0, max_duration=0, since=7)
+        old = (datetime.now() - timedelta(days=30)).strftime("%Y%m%d")
+        new = datetime.now().strftime("%Y%m%d")
 
-        old_date = (datetime.now() - timedelta(days=30)).strftime("%Y%m%d")
-        new_date = datetime.now().strftime("%Y%m%d")
-
-        # Incomplete passes must not increment the consecutive old streak
         for i in range(10):
-            assert mf({"id": f"inc{i}", "upload_date": old_date}, incomplete=True) is None
-        assert date_done[0] is False
+            assert t.match_filter({"id": f"i{i}", "upload_date": old}, incomplete=True) is None
+        assert t.date_done is False
 
-        # 4 old videos, then 1 new video resets streak
         for i in range(4):
-            reason = mf({"id": f"old_a_{i}", "upload_date": old_date}, incomplete=False)
-            assert reason is not None
-        assert mf({"id": "fresh", "upload_date": new_date}, incomplete=False) is None
-        assert date_done[0] is False
+            assert t.match_filter({"id": f"a{i}", "upload_date": old}, incomplete=False) is not None
+        assert t.match_filter({"id": "fresh", "upload_date": new}, incomplete=False) is None
+        assert t.date_done is False
 
-        # Now 5 consecutive old videos trigger cutoff
         for i in range(4):
-            assert mf({"id": f"old_b_{i}", "upload_date": old_date}, incomplete=False) is not None
+            assert t.match_filter({"id": f"b{i}", "upload_date": old}, incomplete=False) is not None
         with pytest.raises(DownloadCancelled):
-            mf({"id": "old_b_4", "upload_date": old_date}, incomplete=False)
-        assert date_done[0] is True
+            t.match_filter({"id": "b4", "upload_date": old}, incomplete=False)
+        assert t.date_done is True
 
-    def test_stop_event_cancels_immediately(self) -> None:
-        stop_event = threading.Event()
-        stop_event.set()
-        mf = dl.make_match_filter(
-            min_duration=0,
-            max_duration=0,
-            since_days=None,
-            stop_event=stop_event,
-            stats=dl.make_stats(),
+    def test_stop_event_and_hooks(self) -> None:
+        stop = threading.Event()
+        stop.set()
+        with pytest.raises(DownloadCancelled):
+            make_tracker(stop=stop).match_filter({"id": "v1", "duration": 300}, incomplete=False)
+
+        t = make_tracker()
+        t.active_pp_path = "/tmp/partial.opus"
+        t.error("ERROR: Sign in to confirm you're not a bot")
+        t.progress_hook({"status": "error"})
+        assert (t.errors, t.bot_blocked, t.rate_limited, t.active_pp_path) == (1, True, False, None)
+
+        rl = make_tracker()
+        rl.error("HTTP Error 429: Too Many Requests")
+        assert (rl.rate_limited, rl.bot_blocked) == (True, False)
+
+        dl_t = make_tracker()
+        dl_t.progress_hook({"status": "finished", "info_dict": {"id": "a", "title": "Song"}})
+        dl_t.postprocessor_hook(
+            {
+                "status": "started",
+                "postprocessor": "ExtractAudio",
+                "info_dict": {"id": "a", "filepath": "/tmp/a.opus"},
+            }
         )
-        with pytest.raises(DownloadCancelled):
-            mf({"id": "v1", "duration": 300}, incomplete=False)
+        assert dl_t.active_pp_path == "/tmp/a.opus"
+        for pp in ("ExtractAudio", "Metadata"):
+            dl_t.postprocessor_hook(
+                {"status": "finished", "postprocessor": pp, "info_dict": {"id": "a"}}
+            )
+        assert dl_t.saved == 0
+        dl_t.postprocessor_hook(move_files_event("a", "Song"))
+        dl_t.postprocessor_hook(move_files_event("a", "Song"))
+        assert (dl_t.active_pp_path, dl_t.saved) == (None, 1)
+
+    def test_tty_progress_hook_sanitizes_and_clears(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        monkeypatch.setattr(dl.sys.stdout, "isatty", lambda: True)
+        t = dl.RunTracker(
+            dl.AppConfig(), dl.parse_target("@t"), threading.Event(), emit_output=True
+        )
+        t.progress_hook(
+            {
+                "status": "downloading",
+                "downloaded_bytes": 50,
+                "total_bytes": 100,
+                "info_dict": {"title": "Line1\nLine2"},
+            }
+        )
+        t.progress_hook({"status": "finished"})
+        out = capsys.readouterr().out
+        assert (
+            "50.0%" in out and "Line1 Line2" in out and "\r\033[K" in out and not t._progress_shown
+        )
 
 
 class TestCompletionAndRetries:
     def test_should_mark_completed_rules(self) -> None:
-        channel = dl.parse_target("@mkbhd")
-        video = dl.parse_target("https://youtu.be/dQw4w9WgXcQ")
-        playlist = dl.parse_target("https://www.youtube.com/playlist?list=PL1")
+        stop = threading.Event()
+        stop.set()
+        cases = [
+            ("@mkbhd", {}, {"saved": 3}, True),
+            ("@mkbhd", {"since": 30}, {"saved": 3}, False),
+            ("https://youtu.be/abc", {}, {"saved": 3}, False),
+            ("https://www.youtube.com/playlist?list=PL1", {}, {"saved": 3}, False),
+            ("@mkbhd", {"dry_run": True}, {"saved": 3}, False),
+            ("@mkbhd", {"stop": stop}, {"saved": 3}, False),
+            ("@mkbhd", {}, {"saved": 2, "rate_limited": True}, False),
+            ("@mkbhd", {}, {"attempt_errors": 2}, False),
+            ("@mkbhd", {}, {"errors": 1, "attempt_errors": 0}, True),  # recovered archived channel
+        ]
+        for raw, kw, attrs, expected in cases:
+            t = make_tracker(raw, **kw)
+            for k, v in attrs.items():
+                setattr(t, k, v)
+            assert t.should_mark_completed(success=True) is expected
 
-        clean_stats = dl.make_stats()
-        clean_stats["downloaded"] = 3
+    def test_retry_backoff_and_stop_interrupt(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        attempts, waits = 0, []
+        stop = threading.Event()
+        monkeypatch.setattr(stop, "wait", lambda s: waits.append(s) or False)
+        t = make_tracker("@test", stop=stop, max_retries=3, retry_wait=10)
 
-        assert dl.should_mark_completed(
-            target=channel,
-            success=True,
-            stats=clean_stats,
-            since_days=None,
-            dry_run=False,
-            stopped=False,
+        def on_download(opts: dict[str, Any], _urls: list[str]) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                t._consecutive_old = 4
+                opts["logger"].error("HTTP Error 429: Too Many Requests")
+            else:
+                assert (t._consecutive_old, t.attempt_errors) == (0, 0)
+                opts["postprocessor_hooks"][0](move_files_event("ok1", "Recovered"))
+
+        monkeypatch.setattr(yt_dlp, "YoutubeDL", make_fake_ydl(on_download))
+        ok = dl.download_target_with_retry(t, dl.make_ydl_opts(t))
+        assert (ok, attempts, waits, t.rate_limited, t.attempt_errors, t.saved) == (
+            True,
+            3,
+            [10, 20],
+            False,
+            0,
+            1,
         )
 
-        # --since mode must NEVER mark a channel permanently completed
-        assert not dl.should_mark_completed(
-            target=channel,
-            success=True,
-            stats=clean_stats,
-            since_days=30,
-            dry_run=False,
-            stopped=False,
-        )
-
-        # Rate-limited channel must NOT be marked completed
-        rl_stats = dl.make_stats()
-        rl_stats["downloaded"] = 2
-        rl_stats["errors"] = 1
-        rl_stats["attempt_errors"] = 1
-        rl_stats["rate_limited"] = True
-        assert not dl.should_mark_completed(
-            target=channel,
-            success=True,
-            stats=rl_stats,
-            since_days=None,
-            dry_run=False,
-            stopped=False,
-        )
-
-        # Failed channel (0 downloaded, unresolved attempt errors even with skipped Shorts)
-        failed_stats = dl.make_stats()
-        failed_stats["skipped"] = 2
-        failed_stats["errors"] = 5
-        failed_stats["attempt_errors"] = 5
-        assert not dl.should_mark_completed(
-            target=channel,
-            success=True,
-            stats=failed_stats,
-            since_days=None,
-            dry_run=False,
-            stopped=False,
-        )
-
-        # Recovered retry on an already-archived channel (attempt_errors == 0) SHOULD complete
-        recovered_archived = dl.make_stats()
-        recovered_archived["errors"] = 1  # from attempt 1
-        recovered_archived["attempt_errors"] = 0  # attempt 2 succeeded cleanly
-        assert dl.should_mark_completed(
-            target=channel,
-            success=True,
-            stats=recovered_archived,
-            since_days=None,
-            dry_run=False,
-            stopped=False,
-        )
-
-        # Dry run, stopped, single video, and playlist are never marked completed
-        assert not dl.should_mark_completed(
-            target=channel, success=True, stats=clean_stats,
-            since_days=None, dry_run=True, stopped=False,
-        )
-        assert not dl.should_mark_completed(
-            target=channel, success=True, stats=clean_stats,
-            since_days=None, dry_run=False, stopped=True,
-        )
-        assert not dl.should_mark_completed(
-            target=video, success=True, stats=clean_stats,
-            since_days=None, dry_run=False, stopped=False,
-        )
-        assert not dl.should_mark_completed(
-            target=playlist, success=True, stats=clean_stats,
-            since_days=None, dry_run=False, stopped=False,
-        )
-
-    def test_retry_backs_off_resets_per_attempt_state_and_aborts_wait_on_stop(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        attempts = 0
-        waits: list[float] = []
-
-        class FakeYDL:
-            def __init__(self, opts: dict[str, Any]) -> None:
-                self.opts = opts
-
-            def __enter__(self) -> FakeYDL:
-                return self
-
-            def __exit__(self, *args: object) -> None:
-                return None
-
-            def download(self, urls: list[str]) -> None:
-                nonlocal attempts
-                attempts += 1
-                logger = self.opts["logger"]
-                if attempts < 3:
-                    # Simulate stale consecutive_old + 429 error before backoff
-                    stats["_consecutive_old"] = 4
-                    logger.error("HTTP Error 429: Too Many Requests")
-                else:
-                    # Verify per-attempt state was reset before attempt 3
-                    assert stats["_consecutive_old"] == 0
-                    assert stats["attempt_errors"] == 0
-                    pp_hook = self.opts["postprocessor_hooks"][0]
-                    pp_hook(
-                        {
-                            "status": "finished",
-                            "postprocessor": "MoveFiles",
-                            "info_dict": {"id": "ok1", "title": "Recovered"},
-                        }
-                    )
-
-        monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYDL)
-
-        stop_event = threading.Event()
-        monkeypatch.setattr(stop_event, "wait", lambda secs: waits.append(secs) or False)
-
-        stats = dl.make_stats()
-        pp_state: dict[str, str | None] = {"path": None}
-        cfg = dl.AppConfig(max_retries=3, retry_wait=10)
-        opts = dl.make_ydl_opts(
-            cfg=cfg,
-            target=dl.parse_target("@test"),
-            stats=stats,
-            pp_in_progress=pp_state,
-            stop_event=stop_event,
-            ui=None,
-            explicit_duration_flags=False,
-        )
-
-        ok = dl.download_target_with_retry(
-            url="https://www.youtube.com/@test/videos",
-            ydl_opts=opts,
-            stats=stats,
-            pp_in_progress=pp_state,
-            stop_event=stop_event,
-            max_retries=cfg.max_retries,
-            retry_wait=cfg.retry_wait,
-        )
-
-        assert ok is True
-        assert attempts == 3
-        assert waits == [10, 20]  # exponential backoff
-        assert stats["rate_limited"] is False
-        assert stats["attempt_errors"] == 0
-        assert stats["downloaded"] == 1
-
-        # Now verify stop_event interrupting retry backoff stops immediately
         attempts = 0
         waits.clear()
-        stop_interrupt = threading.Event()
-        monkeypatch.setattr(stop_interrupt, "wait", lambda secs: waits.append(secs) or True)
-        stats2 = dl.make_stats()
-        opts2 = dl.make_ydl_opts(
-            cfg=cfg,
-            target=dl.parse_target("@test"),
-            stats=stats2,
-            pp_in_progress={"path": None},
-            stop_event=stop_interrupt,
+        stop_int = threading.Event()
+        monkeypatch.setattr(stop_int, "wait", lambda s: waits.append(s) or True)
+        t2 = make_tracker("@test", stop=stop_int, max_retries=3, retry_wait=10)
+        assert (dl.download_target_with_retry(t2, dl.make_ydl_opts(t2)), attempts, waits) == (
+            False,
+            1,
+            [10],
         )
-        ok2 = dl.download_target_with_retry(
-            url="https://www.youtube.com/@test/videos",
-            ydl_opts=opts2,
-            stats=stats2,
-            pp_in_progress={"path": None},
-            stop_event=stop_interrupt,
-            max_retries=3,
-            retry_wait=10,
-        )
-        assert ok2 is False
-        assert attempts == 1
-        assert waits == [10]
 
-    def test_bot_block_fails_fast_without_retries_or_completion(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("via_exception", [False, True])
+    def test_bot_block_fails_fast(
+        self, monkeypatch: pytest.MonkeyPatch, via_exception: bool
     ) -> None:
-        attempts = 0
-        waits: list[float] = []
+        attempts, waits = 0, []
+        stop = threading.Event()
+        monkeypatch.setattr(stop, "wait", lambda s: waits.append(s) or False)
 
-        class BotBlockYDL:
-            def __init__(self, opts: dict[str, Any]) -> None:
-                self.opts = opts
-
-            def __enter__(self) -> BotBlockYDL:
-                return self
-
-            def __exit__(self, *args: object) -> None:
-                return None
-
-            def download(self, urls: list[str]) -> None:
-                nonlocal attempts
-                attempts += 1
-                self.opts["logger"].error("ERROR: Sign in to confirm you're not a bot")
-                # Subsequent video triggers match_filter -> DownloadCancelled bot-block path
-                self.opts["match_filter"]({"id": "next_vid", "duration": 300}, incomplete=False)
-
-        monkeypatch.setattr(yt_dlp, "YoutubeDL", BotBlockYDL)
-        stop_event = threading.Event()
-        monkeypatch.setattr(stop_event, "wait", lambda secs: waits.append(secs) or False)
-
-        target = dl.parse_target("@blocked")
-        stats = dl.make_stats()
-        cfg = dl.AppConfig(max_retries=3, retry_wait=10)
-        opts = dl.make_ydl_opts(
-            cfg=cfg,
-            target=target,
-            stats=stats,
-            pp_in_progress={"path": None},
-            stop_event=stop_event,
-        )
-
-        ok = dl.download_target_with_retry(
-            url=target.url,
-            ydl_opts=opts,
-            stats=stats,
-            pp_in_progress={"path": None},
-            stop_event=stop_event,
-            max_retries=3,
-            retry_wait=10,
-        )
-
-        assert ok is False
-        assert attempts == 1  # failed fast without retrying
-        assert waits == []
-        assert stats["bot_blocked"] is True
-        assert stats["rate_limited"] is False
-        assert not dl.should_mark_completed(
-            target=target,
-            success=True,
-            stats=stats,
-            since_days=None,
-            dry_run=False,
-            stopped=False,
-        )
-
-        # Raised exception containing bot-block text must also fail fast without retry
-        exc_attempts = 0
-
-        class BotExcYDL:
-            def __init__(self, opts: dict[str, Any]) -> None:
-                self.opts = opts
-
-            def __enter__(self) -> BotExcYDL:
-                return self
-
-            def __exit__(self, *args: object) -> None:
-                return None
-
-            def download(self, urls: list[str]) -> None:
-                nonlocal exc_attempts
-                exc_attempts += 1
+        def on_download(opts: dict[str, Any], _urls: list[str]) -> None:
+            nonlocal attempts
+            attempts += 1
+            if via_exception:
                 raise RuntimeError("Sign in to confirm you're not a bot")
+            opts["logger"].error("ERROR: Sign in to confirm you're not a bot")
+            opts["match_filter"]({"id": "next", "duration": 300}, incomplete=False)
 
-        monkeypatch.setattr(yt_dlp, "YoutubeDL", BotExcYDL)
-        exc_stats = dl.make_stats()
-        exc_opts = dl.make_ydl_opts(
-            cfg=cfg,
-            target=target,
-            stats=exc_stats,
-            pp_in_progress={"path": None},
-            stop_event=stop_event,
-        )
-        ok_exc = dl.download_target_with_retry(
-            url=target.url,
-            ydl_opts=exc_opts,
-            stats=exc_stats,
-            pp_in_progress={"path": None},
-            stop_event=stop_event,
-            max_retries=3,
-            retry_wait=10,
-        )
-        assert ok_exc is False
-        assert exc_attempts == 1
-        assert waits == []
-        assert exc_stats["bot_blocked"] is True
+        monkeypatch.setattr(yt_dlp, "YoutubeDL", make_fake_ydl(on_download))
+        t = make_tracker("@blocked", stop=stop, max_retries=3, retry_wait=10)
+        ok = dl.download_target_with_retry(t, dl.make_ydl_opts(t))
+        assert (ok, attempts, waits, t.bot_blocked, t.rate_limited) == (False, 1, [], True, False)
+        assert not t.should_mark_completed(success=True)
 
 
-class TestHooksAndStats:
-    def test_errors_not_double_counted_and_bot_vs_rate_limit_split(self) -> None:
-        stats = dl.make_stats()
-        pp_state: dict[str, str | None] = {"path": "/tmp/partial.opus"}
-        logger = dl.YtdlpLogger(stats, pp_in_progress=pp_state)
-        progress_hook = dl.make_progress_hook(pp_state, ui=None)
-
-        logger.error("ERROR: Sign in to confirm you're not a bot")
-        progress_hook({"status": "error"})
-
-        assert stats["errors"] == 1
-        assert stats["bot_blocked"] is True
-        assert stats["rate_limited"] is False
-        assert pp_state["path"] is None
-
-        rl_stats = dl.make_stats()
-        rl_logger = dl.YtdlpLogger(rl_stats)
-        rl_logger.error("HTTP Error 429: Too Many Requests")
-        assert rl_stats["rate_limited"] is True
-        assert rl_stats["bot_blocked"] is False
-
-    def test_downloaded_counted_only_after_final_movefiles_postprocessor(self) -> None:
-        stats = dl.make_stats()
-        pp_state: dict[str, str | None] = {"path": None}
-        progress_hook = dl.make_progress_hook(pp_state, ui=None)
-        pp_hook = dl.make_postprocessor_hook(stats, pp_state, ui=None)
-
-        # Raw stream finish and intermediate postprocessors must NOT count as saved
-        progress_hook({"status": "finished", "info_dict": {"id": "abc", "title": "Song"}})
-        pp_hook(
-            {
-                "status": "started",
-                "postprocessor": "ExtractAudio",
-                "info_dict": {"id": "abc", "filepath": "/tmp/a.opus"},
-            }
-        )
-        assert pp_state["path"] == "/tmp/a.opus"
-        pp_hook(
-            {
-                "status": "finished",
-                "postprocessor": "ExtractAudio",
-                "info_dict": {"id": "abc", "title": "Song"},
-            }
-        )
-        pp_hook(
-            {
-                "status": "finished",
-                "postprocessor": "Metadata",
-                "info_dict": {"id": "abc", "title": "Song"},
-            }
-        )
-        assert stats["downloaded"] == 0
-
-        # Final MoveFiles postprocessor counts once
-        pp_hook(
-            {
-                "status": "finished",
-                "postprocessor": "MoveFiles",
-                "info_dict": {"id": "abc", "title": "Song"},
-            }
-        )
-        pp_hook(
-            {
-                "status": "finished",
-                "postprocessor": "MoveFiles",
-                "info_dict": {"id": "abc", "title": "Song"},
-            }
-        )
-        assert pp_state["path"] is None
-        assert stats["downloaded"] == 1
-
-
-class TestYdlOptionsAndFilenameBytes:
-    def test_audio_default_opus_and_video_mp4_modes(self, tmp_path: Path) -> None:
-        stop_event = threading.Event()
-        audio_cfg = dl.AppConfig(output_dir=str(tmp_path), mode="audio", fmt="opus")
-        audio_opts = dl.make_ydl_opts(
-            cfg=audio_cfg,
-            target=dl.parse_target("@chan"),
-            stats=dl.make_stats(),
-            pp_in_progress={"path": None},
-            stop_event=stop_event,
-        )
-        assert audio_opts["format"] == "bestaudio/best"
-        assert audio_opts["paths"] == {"home": str(tmp_path)}
-        assert "trim_file_name" not in audio_opts
-        assert audio_opts["postprocessors"][0] == {
+class TestYdlOptionsAndFilenames:
+    def test_audio_video_opts_and_single_video_duration(self, tmp_path: Path) -> None:
+        a_opts = dl.make_ydl_opts(make_tracker("@chan", output_dir=str(tmp_path)))
+        assert a_opts["format"] == "bestaudio/best"
+        assert a_opts["lazy_playlist"] is True
+        assert a_opts["paths"] == {"home": str(tmp_path)} and "trim_file_name" not in a_opts
+        assert a_opts["postprocessors"][0] == {
             "key": "FFmpegExtractAudio",
             "preferredcodec": "opus",
         }
-        assert audio_opts["postprocessors"][1]["key"] == "FFmpegMetadata"
+        assert a_opts["postprocessors"][1]["key"] == "FFmpegMetadata"
 
-        archive_path = tmp_path / "archive.txt"
-        archive_path.write_text("youtube dQw4w9WgXcQ\n", encoding="utf-8")
-        video_cfg = dl.AppConfig(
+        archive = tmp_path / "archive.txt"
+        archive.write_text("youtube dQw4w9WgXcQ\n", encoding="utf-8")
+        vt = make_tracker(
+            "https://youtu.be/dQw4w9WgXcQ",
             output_dir=str(tmp_path),
-            archive_file=str(archive_path),
+            archive_file=str(archive),
             mode="video",
             fmt="mp4",
             max_height=720,
@@ -586,61 +328,28 @@ class TestYdlOptionsAndFilenameBytes:
             metadata=True,
             dry_run=True,
         )
-        video_opts = dl.make_ydl_opts(
-            cfg=video_cfg,
-            target=dl.parse_target("https://youtu.be/dQw4w9WgXcQ"),
-            stats=dl.make_stats(),
-            pp_in_progress={"path": None},
-            stop_event=stop_event,
-        )
-        assert "height<=720" in video_opts["format"]
-        assert video_opts["merge_output_format"] == "mp4"
-        assert all(pp["key"] != "FFmpegExtractAudio" for pp in video_opts["postprocessors"])
-        assert video_opts["writesubtitles"] is True
-        assert video_opts["writeautomaticsub"] is True
-        assert video_opts["subtitleslangs"] == ["en", "th"]
-        assert video_opts["writeinfojson"] is True
-        assert video_opts["simulate"] is True
-        # Dry-run MUST keep download_archive so yt-dlp skips already-downloaded videos
-        assert video_opts["download_archive"] == str(archive_path)
-
-    def test_single_video_skips_default_duration_filter_unless_explicit(self) -> None:
-        stop_event = threading.Event()
-        cfg = dl.AppConfig(min_duration=120, max_duration=5400)
-
-        opts_default = dl.make_ydl_opts(
-            cfg=cfg,
-            target=dl.parse_target("https://youtu.be/short123"),
-            stats=dl.make_stats(),
-            pp_in_progress={"path": None},
-            stop_event=stop_event,
-            explicit_duration_flags=False,
-        )
-        short_check = opts_default["match_filter"](
-            {"id": "short123", "duration": 30}, incomplete=False
-        )
-        assert short_check is None
-
-        opts_explicit = dl.make_ydl_opts(
-            cfg=cfg,
-            target=dl.parse_target("https://youtu.be/short123"),
-            stats=dl.make_stats(),
-            pp_in_progress={"path": None},
-            stop_event=stop_event,
-            explicit_duration_flags=True,
-        )
+        v_opts = dl.make_ydl_opts(vt)
+        assert "height<=720" in v_opts["format"] and v_opts["merge_output_format"] == "mp4"
+        assert all(pp["key"] != "FFmpegExtractAudio" for pp in v_opts["postprocessors"])
         assert (
-            opts_explicit["match_filter"]({"id": "short123", "duration": 30}, incomplete=False)
-            is not None
+            v_opts["writesubtitles"],
+            v_opts["writeautomaticsub"],
+            v_opts["subtitleslangs"],
+        ) == (
+            True,
+            True,
+            ["en", "th"],
         )
+        assert (v_opts["writeinfojson"], v_opts["simulate"], v_opts["download_archive"]) == (
+            True,
+            True,
+            str(archive),
+        )
+        assert vt.match_filter({"id": "s1", "duration": 30}, incomplete=False) is None
+        et = make_tracker("https://youtu.be/dQw4w9WgXcQ", explicit_dur=True)
+        assert et.match_filter({"id": "s1", "duration": 30}, incomplete=False) is not None
 
-    @pytest.mark.parametrize(
-        "output_dir",
-        [
-            "downloads",
-            "/tmp/" + "very_long_backup_directory_" * 5 + "out",
-        ],
-    )
+    @pytest.mark.parametrize("output_dir", ["downloads", "/tmp/" + "very_long_dir_" * 6 + "out"])
     @pytest.mark.parametrize(
         "raw_title",
         [
@@ -649,16 +358,9 @@ class TestYdlOptionsAndFilenameBytes:
             "Long English Title Explaining Something Important About Python " * 4,
         ],
     )
-    def test_real_ytdlp_filename_preserves_id_channel_and_byte_limit(
-        self, output_dir: str, raw_title: str
-    ) -> None:
-        cfg = dl.AppConfig(output_dir=output_dir, max_filename_bytes=150)
+    def test_real_ytdlp_filename_byte_limit(self, output_dir: str, raw_title: str) -> None:
         opts = dl.make_ydl_opts(
-            cfg=cfg,
-            target=dl.parse_target("@thai"),
-            stats=dl.make_stats(),
-            pp_in_progress={"path": None},
-            stop_event=threading.Event(),
+            make_tracker("@thai", output_dir=output_dir, max_filename_bytes=150)
         )
         info: dict[str, Any] = {
             "id": "dQw4w9WgXcQ",
@@ -670,396 +372,187 @@ class TestYdlOptionsAndFilenameBytes:
         assert opts["match_filter"](info, incomplete=False) is None
         with yt_dlp.YoutubeDL(cast(Any, opts)) as ydl:
             full_path = Path(ydl.prepare_filename(cast(Any, info)))
-
-        assert full_path.parent.name == "TestChannel"
-        assert "[dQw4w9WgXcQ].opus" in full_path.name
-        assert len(full_path.name.encode("utf-8")) <= cfg.max_filename_bytes
-        assert info["title"] == raw_title  # original metadata title untouched
+        assert full_path.parent.name == "TestChannel" and "[dQw4w9WgXcQ].opus" in full_path.name
+        assert len(full_path.name.encode("utf-8")) <= 150 and info["title"] == raw_title
 
 
-class TestRichUIAndSignals:
-    def test_rich_ui_escapes_hostile_markup_and_renders_badges(self) -> None:
-        console = Console(record=True, width=120, force_terminal=False)
-        ui = dl.DownloadUI(console=console)
-        hostile_title = "Song [/bold] [Official MV] [red]Live"
-        hostile_err = "ERROR: [/cyan] Failed [403]"
-
-        with ui:
-            ui.print_header(dl.AppConfig(output_dir="out/[test]"), 1, 0)
-            ui.update_download_progress(hostile_title, 50, 100)
-            ui.finish_download_progress()
-            ui.log_event("saved", hostile_title)
-            ui.log_event("dry-run", hostile_title)
-            ui.log_event("warning", hostile_err)
-            ui.log_event("error", hostile_err)
-        ui.print_summary(
-            [
-                {
-                    "target": "@band[/red]",
-                    "kind": "channel",
-                    "downloaded": 1,
-                    "planned": 0,
-                    "skipped": 0,
-                    "errors": 0,
-                    "status": "[green]ok[/green]",
-                }
-            ],
-            dry_run=False,
-            stopped=False,
-            log_file="logs/[run].log",
-        )
-
-        rendered = console.export_text()
-        assert "[saved]" in rendered
-        assert "[would download]" in rendered
-        assert "[warn]" in rendered
-        assert "[error]" in rendered
-        assert hostile_title in rendered
-        assert hostile_err in rendered
-        assert "@band[/red]" in rendered
-
-    def test_double_sigint_sets_stop_then_raises_and_restores_handler(self, tmp_path: Path) -> None:
-        partial = tmp_path / "incomplete.opus"
-        partial.write_bytes(b"partial")
-        pp_state: dict[str, str | None] = {"path": str(partial)}
-
-        stop_event = threading.Event()
-        prev = dl.install_signal_handlers(stop_event)
-        try:
-            handler = signal.getsignal(signal.SIGINT)
-            assert callable(handler)
-            # 1st Ctrl+C sets graceful stop_event without raising
-            handler(signal.SIGINT, None)
-            assert stop_event.is_set()
-            # 2nd Ctrl+C raises KeyboardInterrupt
-            with pytest.raises(KeyboardInterrupt):
-                handler(signal.SIGINT, None)
-        finally:
-            signal.signal(signal.SIGINT, prev)
-
-        dl.cleanup_partial_file(pp_state)
-        assert not partial.exists()
-        assert pp_state["path"] is None
-
-
-class TestConfigAndPreflight:
-    def test_config_toml_loaded_and_overridden_by_cli(self, tmp_path: Path) -> None:
+class TestConfigPreflightAndSignals:
+    def test_toml_loading_cli_override_and_mode_switch(self, tmp_path: Path) -> None:
         cfg_file = tmp_path / "config.toml"
         cfg_file.write_text(
-            'format = "flac"\nmin_duration = 60\nrate_limit = "5M"\nunknown_key = 123\n',
-            encoding="utf-8",
+            'format = "FLAC"\nmin_duration = 60\nrate_limit = "5M"\nunknown_key = 1\n', "utf-8"
         )
-        warnings: list[str] = []
-        cfg, explicit_duration = dl.resolve_config(
-            ["--config", str(cfg_file), "--format", "m4a", "--since", "14"],
-            warn_fn=warnings.append,
+        warns: list[str] = []
+        cfg, exp_dur = dl.resolve_config(
+            ["--config", str(cfg_file), "--format", "m4a", "--since", "14"], warn_fn=warns.append
         )
-        assert cfg.fmt == "m4a"
-        assert cfg.min_duration == 60
-        assert cfg.rate_limit == 5 * 1024 * 1024
-        assert cfg.since == 14
-        assert explicit_duration is False
-        assert any("unknown_key" in w for w in warnings)
+        assert (cfg.fmt, cfg.min_duration, cfg.rate_limit, cfg.since, exp_dur) == (
+            "m4a",
+            60,
+            5 * 1024**2,
+            14,
+            False,
+        )
+        assert any("unknown_key" in w for w in warns)
 
-    def test_config_toml_rejects_wrong_types(self, tmp_path: Path) -> None:
-        bad_cfg = tmp_path / "bad.toml"
-        bad_cfg.write_text('since = "7"\n', encoding="utf-8")
-        with pytest.raises(ValueError, match="integer"):
-            dl.load_toml_config(bad_cfg)
+        cfg_vid, _ = dl.resolve_config(["--config", str(cfg_file), "--video"])
+        assert (cfg_vid.mode, cfg_vid.fmt) == ("video", "mp4")
 
-    def test_preflight_catches_invalid_options(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+        cfg_empty, _ = dl.resolve_config(["--config", str(cfg_file), "--format", ""])
+        assert cfg_empty.fmt == ""
+
+        bad = tmp_path / "bad.toml"
+        bad.write_text('since = "7"\n', encoding="utf-8")
+        with pytest.raises(ValueError, match="int"):
+            dl.load_toml_config(bad)
+
+    def test_preflight_and_sigint(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(dl.shutil, "which", lambda cmd: "/usr/bin/" + cmd)
-
-        # Invalid mode and retry/sleep settings
-        errors_mode, _ = dl.run_preflight_checks(
+        errs, _ = dl.run_preflight_checks(
             dl.AppConfig(
                 mode=cast(Any, "podcast"),
                 max_retries=0,
                 since=-1,
                 sleep_min=10,
                 sleep_max=5,
+                min_duration=500,
+                max_duration=100,
+                browser="firefox",
+                cookiefile=str(tmp_path / "missing.txt"),
             )
         )
-        assert any("mode" in e.lower() for e in errors_mode)
-        assert any("max_retries" in e.lower() for e in errors_mode)
-        assert any("--since" in e.lower() for e in errors_mode)
-        assert any("sleep_max" in e.lower() for e in errors_mode)
+        joined = "\n".join(errs).lower()
+        for needle in (
+            "mode",
+            "max_retries",
+            "--since",
+            "sleep_max",
+            "min-duration",
+            "both",
+            "not found",
+        ):
+            assert needle in joined
 
-        # Both --browser and --cookies
-        cfg = dl.AppConfig(browser="firefox", cookiefile=str(tmp_path / "c.txt"))
-        errors, _ = dl.run_preflight_checks(cfg)
-        assert any("both" in e.lower() for e in errors)
-
-        # Missing cookies file
-        cfg = dl.AppConfig(cookiefile=str(tmp_path / "missing.txt"))
-        errors, _ = dl.run_preflight_checks(cfg)
-        assert any("not found" in e.lower() for e in errors)
-
-        # Missing ffmpeg fails normal run, allowed in dry_run
         monkeypatch.setattr(dl.shutil, "which", lambda _cmd: None)
-        errors_normal, _ = dl.run_preflight_checks(dl.AppConfig(dry_run=False))
-        assert any("ffmpeg" in e.lower() for e in errors_normal)
+        e_norm, warns = dl.run_preflight_checks(dl.AppConfig(dry_run=False))
+        e_dry, _ = dl.run_preflight_checks(dl.AppConfig(dry_run=True))
+        assert any("ffmpeg" in e.lower() for e in e_norm) and not any(
+            "ffmpeg" in e.lower() for e in e_dry
+        )
+        assert any("deno" in w.lower() for w in warns)
 
-        errors_dry, _ = dl.run_preflight_checks(dl.AppConfig(dry_run=True))
-        assert not any("ffmpeg" in e.lower() for e in errors_dry)
-
-        # Invalid duration bounds
-        monkeypatch.setattr(dl.shutil, "which", lambda cmd: "/usr/bin/" + cmd)
-        errors_dur, _ = dl.run_preflight_checks(dl.AppConfig(min_duration=500, max_duration=100))
-        assert any("min-duration" in e.lower() or "min_duration" in e.lower() for e in errors_dur)
-
-    def test_video_flag_overrides_audio_format_from_config(self, tmp_path: Path) -> None:
-        cfg_file = tmp_path / "config.toml"
-        cfg_file.write_text('format = "FLAC"\n', encoding="utf-8")
-        cfg, _ = dl.resolve_config(["--config", str(cfg_file), "--video"])
-        assert cfg.mode == "video"
-        assert cfg.fmt == "mp4"
+        partial = tmp_path / "incomplete.opus"
+        partial.write_bytes(b"partial")
+        stop = threading.Event()
+        t = make_tracker(stop=stop)
+        t.active_pp_path = str(partial)
+        prev = dl.install_signal_handlers(stop)
+        try:
+            handler = signal.getsignal(signal.SIGINT)
+            assert callable(handler)
+            handler(signal.SIGINT, None)
+            assert stop.is_set()
+            with pytest.raises(KeyboardInterrupt):
+                handler(signal.SIGINT, None)
+        finally:
+            signal.signal(signal.SIGINT, prev)
+        t.cleanup_partial_file()
+        assert not partial.exists() and t.active_pp_path is None
 
 
 class TestEndToEndMain:
-    def test_full_run_marks_completed_and_second_run_skips_while_since_reruns(
+    def test_resume_lifecycle_and_since_skip(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
         monkeypatch.chdir(tmp_path)
         monkeypatch.setattr(dl.shutil, "which", lambda cmd: "/usr/bin/" + cmd)
+        calls: list[str] = []
 
-        download_calls: list[str] = []
+        def on_dl(opts: dict[str, Any], urls: list[str]) -> None:
+            calls.extend(urls)
+            opts["postprocessor_hooks"][0](move_files_event("v1", "Demo [Official]"))
 
-        class StubYDL:
-            def __init__(self, opts: dict[str, Any]) -> None:
-                self.opts = opts
+        monkeypatch.setattr(yt_dlp, "YoutubeDL", make_fake_ydl(on_dl))
+        prev = signal.getsignal(signal.SIGINT)
 
-            def __enter__(self) -> StubYDL:
-                return self
+        assert dl.main(["@demo", "--since", "7"]) == 0
+        assert len(calls) == 1 and not (tmp_path / "completed_channels.txt").exists()
+        assert signal.getsignal(signal.SIGINT) is prev
 
-            def __exit__(self, *args: object) -> None:
-                return None
-
-            def download(self, urls: list[str]) -> None:
-                download_calls.extend(urls)
-                pp_hook = self.opts["postprocessor_hooks"][0]
-                pp_hook(
-                    {
-                        "status": "finished",
-                        "postprocessor": "MoveFiles",
-                        "info_dict": {"id": "v1", "title": "Demo [Official]"},
-                    }
-                )
-
-        monkeypatch.setattr(yt_dlp, "YoutubeDL", StubYDL)
-
-        prev_handler = signal.getsignal(signal.SIGINT)
-
-        # 1. Incremental --since run downloads, but must NOT mark channel completed
-        rc = dl.main(["@demo", "--since", "7"])
-        assert rc == 0
-        assert len(download_calls) == 1
-        assert not (tmp_path / "completed_channels.txt").exists()
-        assert signal.getsignal(signal.SIGINT) is prev_handler
-
-        # 2. Full run downloads and marks canonical channel key completed
-        rc = dl.main(["@demo"])
-        assert rc == 0
-        assert len(download_calls) == 2
-        completed_text = (tmp_path / "completed_channels.txt").read_text(encoding="utf-8")
-        assert "channel:/@demo/videos" in completed_text
+        assert dl.main(["@demo"]) == 0 and len(calls) == 2
+        assert "channel:/@demo/videos" in (tmp_path / "completed_channels.txt").read_text("utf-8")
         assert (tmp_path / "downloader.log").exists()
 
-        # 3. Second full run with equivalent URL variant skips cached channel
-        rc = dl.main(["https://www.youtube.com/@DEMO/featured"])
-        assert rc == 0
-        assert len(download_calls) == 2  # skipped!
+        assert dl.main(["https://www.youtube.com/@DEMO/featured"]) == 0 and len(calls) == 2
         out = capsys.readouterr().out
-        assert "Run Summary" in out
-        assert "cached" in out
-        assert "[saved]" in out
-        assert "Demo [Official]" in out
+        for s in ("Run Summary", "cached", "[saved]", "Demo [Official]"):
+            assert s in out
 
-    def test_summary_statuses_total_row_and_hints(
+    def test_summary_statuses_hints_and_precedence(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
         monkeypatch.chdir(tmp_path)
         monkeypatch.setattr(dl.shutil, "which", lambda cmd: "/usr/bin/" + cmd)
 
-        # 1. Partial run: 1 saved + 1 error -> row & Total show 'partial', exit code 0
-        class PartialYDL:
-            def __init__(self, opts: dict[str, Any]) -> None:
-                self.opts = opts
+        def partial_dl(opts: dict[str, Any], _urls: list[str]) -> None:
+            opts["postprocessor_hooks"][0](move_files_event("ok1", "Good Video"))
+            opts["logger"].error("ERROR: Video unavailable")
 
-            def __enter__(self) -> PartialYDL:
-                return self
-
-            def __exit__(self, *args: object) -> None:
-                return None
-
-            def download(self, urls: list[str]) -> None:
-                self.opts["postprocessor_hooks"][0](
-                    {
-                        "status": "finished",
-                        "postprocessor": "MoveFiles",
-                        "info_dict": {"id": "ok1", "title": "Good Video"},
-                    }
-                )
-                self.opts["logger"].error("ERROR: Video unavailable")
-
-        monkeypatch.setattr(yt_dlp, "YoutubeDL", PartialYDL)
-        rc = dl.main(["@partialchan"])
-        assert rc == 0
+        monkeypatch.setattr(yt_dlp, "YoutubeDL", make_fake_ydl(partial_dl))
+        assert dl.main(["@partial"]) == 0
         out = capsys.readouterr().out
-        assert "partial" in out
-        assert "done" not in out
+        assert "partial" in out and "done" not in out
 
-        # 2. Bot-blocked without cookies -> 'bot-blocked', Total 'failed', cookie hint, exit 1
-        class BotYDL:
-            def __init__(self, opts: dict[str, Any]) -> None:
-                self.opts = opts
+        def bot_dl(opts: dict[str, Any], _urls: list[str]) -> None:
+            opts["logger"].error("ERROR: Sign in to confirm you're not a bot")
 
-            def __enter__(self) -> BotYDL:
-                return self
+        monkeypatch.setattr(yt_dlp, "YoutubeDL", make_fake_ydl(bot_dl))
+        assert dl.main(["@bot"]) == 1
+        out = capsys.readouterr().out
+        assert (
+            "bot-blocked" in out
+            and "failed" in out
+            and "--browser firefox or --cookies cookies.txt" in out
+        )
+        assert dl.main(["@bot", "--browser", "firefox"]) == 1
+        assert "Re-export cookies.txt or refresh your browser login" in capsys.readouterr().out
 
-            def __exit__(self, *args: object) -> None:
-                return None
+        stop = threading.Event()
+        stop.set()
+        for cfg_kw, attrs, ok, exp in [
+            ({"stop": stop}, {"bot_blocked": True}, False, "stopped"),
+            ({}, {"bot_blocked": True, "rate_limited": True}, False, "bot-blocked"),
+            ({}, {"rate_limited": True}, False, "rate-limited"),
+            ({}, {"saved": 0, "attempt_errors": 1}, True, "failed"),
+            ({"dry_run": True}, {"saved": 2, "attempt_errors": 1}, True, "partial"),
+            ({"dry_run": True}, {"saved": 2}, True, "dry-run"),
+            ({}, {"saved": 1, "date_done": True}, True, "up to date"),
+            ({}, {"saved": 1}, True, "ok"),
+        ]:
+            t = make_tracker(**cfg_kw)
+            for k, v in attrs.items():
+                setattr(t, k, v)
+            assert t.classify_outcome(success=ok) == exp
 
-            def download(self, urls: list[str]) -> None:
-                self.opts["logger"].error("ERROR: Sign in to confirm you're not a bot")
-
-        monkeypatch.setattr(yt_dlp, "YoutubeDL", BotYDL)
-        rc = dl.main(["@botchan"])
-        assert rc == 1
-        out = " ".join(capsys.readouterr().out.split())
-        assert "bot-blocked" in out
-        assert "failed" in out
-        assert "--browser firefox or --cookies cookies.txt" in out
-
-        # 3. Bot-blocked WITH cookies -> refresh-cookies hint
-        rc = dl.main(["@botchan", "--browser", "firefox"])
-        assert rc == 1
-        out = " ".join(capsys.readouterr().out.split())
-        assert "Re-export cookies.txt or refresh your browser login" in out
-
-        # 4. Generic failed error with hostile Rich markup -> safely escaped hint
         rows = [
-            {
-                "target": "@broken",
-                "kind": "channel",
-                "downloaded": 0,
-                "planned": 0,
-                "skipped": 0,
-                "errors": 1,
-                "outcome": "failed",
-                "status": "[red]failed[/red]",
-                "last_error": "ERROR: [/bold] DNS lookup failed [Errno 8]",
-            },
-            {
-                "target": "@throttled",
-                "kind": "channel",
-                "downloaded": 0,
-                "planned": 0,
-                "skipped": 0,
-                "errors": 1,
-                "outcome": "rate-limited",
-                "status": "[red]rate-limited[/red]",
-                "last_error": "HTTP Error 429: Too Many Requests",
-            },
+            dl.SummaryRow("@b1", "channel", 0, 0, 1, "bot-blocked", "bot"),
+            dl.SummaryRow("@b2", "channel", 0, 0, 1, "bot-blocked", "bot"),
+            dl.SummaryRow("@r1", "channel", 0, 0, 1, "rate-limited", "429"),
+            dl.SummaryRow("@f1", "channel", 0, 0, 1, "failed", "E" * 150),
+            dl.SummaryRow("@f2", "channel", 0, 0, 1, "failed", "E" * 150),
+            dl.SummaryRow("@f3", "channel", 0, 0, 1, "failed", "second unique"),
+            dl.SummaryRow("@f4", "channel", 0, 0, 1, "failed", "third unique"),
         ]
         hints = dl.build_summary_hints(rows, has_cookies=False)
-        assert any("sleep_min/sleep_max" in h for h in hints)
-        assert any("[/bold] DNS lookup failed [Errno 8]" in h for h in hints)
-
-        rec_console = Console(record=True, width=120, force_terminal=False)
-        dl.DownloadUI(console=rec_console).print_summary(
-            rows, dry_run=False, stopped=False, log_file="downloader.log", hints=hints
+        assert (
+            len(hints) == 4
+            and "sleep_min/sleep_max" in hints[1]
+            and hints[2] == "@f1: " + "E" * 117 + "..."
+            and hints[3] == "@f3: second unique"
         )
-        rendered = rec_console.export_text()
-        assert "Hint:" in rendered
-        assert "[/bold] DNS lookup failed [Errno 8]" in rendered
-        assert "failed" in rendered
 
-    def test_classify_outcome_precedence_and_hint_dedup_truncation(self) -> None:
-        def s(**overrides: Any) -> dict[str, Any]:
-            base = dl.make_stats()
-            base.update(overrides)
-            return base
-
-        # Precedence: stopped > bot-blocked > rate-limited > failed > partial
-        # > dry-run > up to date > ok
-        assert dl.classify_target_outcome(
-            success=False, stats=s(bot_blocked=True, rate_limited=True),
-            dry_run=False, stopped=True, date_done=False,
-        )[0] == "stopped"
-        assert dl.classify_target_outcome(
-            success=False, stats=s(bot_blocked=True, rate_limited=True),
-            dry_run=False, stopped=False, date_done=False,
-        )[0] == "bot-blocked"
-        assert dl.classify_target_outcome(
-            success=False, stats=s(rate_limited=True),
-            dry_run=False, stopped=False, date_done=False,
-        )[0] == "rate-limited"
-        assert dl.classify_target_outcome(
-            success=True, stats=s(downloaded=0, attempt_errors=1),
-            dry_run=False, stopped=False, date_done=False,
-        )[0] == "failed"
-        assert dl.classify_target_outcome(
-            success=True, stats=s(planned=0, attempt_errors=1),
-            dry_run=True, stopped=False, date_done=False,
-        )[0] == "failed"
-        assert dl.classify_target_outcome(
-            success=True, stats=s(planned=2, attempt_errors=1),
-            dry_run=True, stopped=False, date_done=False,
-        )[0] == "partial"
-        assert dl.classify_target_outcome(
-            success=True, stats=s(planned=2, attempt_errors=0),
-            dry_run=True, stopped=False, date_done=False,
-        )[0] == "dry-run"
-        assert dl.classify_target_outcome(
-            success=True, stats=s(downloaded=1, attempt_errors=0),
-            dry_run=False, stopped=False, date_done=True,
-        )[0] == "up to date"
-        assert dl.classify_target_outcome(
-            success=True, stats=s(downloaded=1, attempt_errors=0),
-            dry_run=False, stopped=False, date_done=False,
-        )[0] == "ok"
-
-        # Total row stopped takes precedence over failed
-        stopped_console = Console(record=True, width=120, force_terminal=False)
-        dl.DownloadUI(console=stopped_console).print_summary(
-            [
-                {
-                    "target": "@a",
-                    "kind": "channel",
-                    "downloaded": 0,
-                    "planned": 0,
-                    "skipped": 0,
-                    "errors": 1,
-                    "outcome": "failed",
-                    "status": "[red]failed[/red]",
-                }
-            ],
-            dry_run=False,
-            stopped=True,
-            log_file="downloader.log",
+        dl.print_summary([rows[3]], dry_run=False, stopped=True, log_file="downloader.log")
+        assert (
+            "stopped"
+            in [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("Total")][0]
         )
-        total_line = [
-            line for line in stopped_console.export_text().splitlines() if "Total" in line
-        ][0]
-        assert "stopped" in total_line
-
-        # Hints deduplicate repeated bot-block/rate-limit/error lines, trim >120 chars, cap at 2
-        long_err = "E" * 150
-        rows = [
-            {"target": "@b1", "outcome": "bot-blocked", "last_error": "bot"},
-            {"target": "@b2", "outcome": "bot-blocked", "last_error": "bot"},
-            {"target": "@r1", "outcome": "rate-limited", "last_error": "429"},
-            {"target": "@r2", "outcome": "rate-limited", "last_error": "429"},
-            {"target": "@f1", "outcome": "failed", "last_error": long_err},
-            {"target": "@f2", "outcome": "failed", "last_error": long_err},  # duplicate
-            {"target": "@f3", "outcome": "failed", "last_error": "second unique error"},
-            {"target": "@f4", "outcome": "failed", "last_error": "third unique error"},
-        ]
-        hints = dl.build_summary_hints(rows, has_cookies=False)
-        assert len(hints) == 4  # 1 bot + 1 rate-limit + 2 capped unique generic errors
-        assert hints[2].startswith("@f1: ") and hints[2].endswith("...")
-        assert len(hints[2].removeprefix("@f1: ")) == 120
-        assert hints[3] == "@f3: second unique error"
