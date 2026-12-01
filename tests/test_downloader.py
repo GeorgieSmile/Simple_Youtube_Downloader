@@ -377,9 +377,112 @@ class TestCompletionAndRetries:
         assert attempts == 1
         assert waits == [10]
 
+    def test_bot_block_fails_fast_without_retries_or_completion(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        attempts = 0
+        waits: list[float] = []
+
+        class BotBlockYDL:
+            def __init__(self, opts: dict[str, Any]) -> None:
+                self.opts = opts
+
+            def __enter__(self) -> BotBlockYDL:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def download(self, urls: list[str]) -> None:
+                nonlocal attempts
+                attempts += 1
+                self.opts["logger"].error("ERROR: Sign in to confirm you're not a bot")
+                # Subsequent video triggers match_filter -> DownloadCancelled bot-block path
+                self.opts["match_filter"]({"id": "next_vid", "duration": 300}, incomplete=False)
+
+        monkeypatch.setattr(yt_dlp, "YoutubeDL", BotBlockYDL)
+        stop_event = threading.Event()
+        monkeypatch.setattr(stop_event, "wait", lambda secs: waits.append(secs) or False)
+
+        target = dl.parse_target("@blocked")
+        stats = dl.make_stats()
+        cfg = dl.AppConfig(max_retries=3, retry_wait=10)
+        opts = dl.make_ydl_opts(
+            cfg=cfg,
+            target=target,
+            stats=stats,
+            pp_in_progress={"path": None},
+            stop_event=stop_event,
+        )
+
+        ok = dl.download_target_with_retry(
+            url=target.url,
+            ydl_opts=opts,
+            stats=stats,
+            pp_in_progress={"path": None},
+            stop_event=stop_event,
+            max_retries=3,
+            retry_wait=10,
+        )
+
+        assert ok is False
+        assert attempts == 1  # failed fast without retrying
+        assert waits == []
+        assert stats["bot_blocked"] is True
+        assert stats["rate_limited"] is False
+        assert not dl.should_mark_completed(
+            target=target,
+            success=True,
+            stats=stats,
+            since_days=None,
+            dry_run=False,
+            stopped=False,
+        )
+
+        # Raised exception containing bot-block text must also fail fast without retry
+        exc_attempts = 0
+
+        class BotExcYDL:
+            def __init__(self, opts: dict[str, Any]) -> None:
+                self.opts = opts
+
+            def __enter__(self) -> BotExcYDL:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def download(self, urls: list[str]) -> None:
+                nonlocal exc_attempts
+                exc_attempts += 1
+                raise RuntimeError("Sign in to confirm you're not a bot")
+
+        monkeypatch.setattr(yt_dlp, "YoutubeDL", BotExcYDL)
+        exc_stats = dl.make_stats()
+        exc_opts = dl.make_ydl_opts(
+            cfg=cfg,
+            target=target,
+            stats=exc_stats,
+            pp_in_progress={"path": None},
+            stop_event=stop_event,
+        )
+        ok_exc = dl.download_target_with_retry(
+            url=target.url,
+            ydl_opts=exc_opts,
+            stats=exc_stats,
+            pp_in_progress={"path": None},
+            stop_event=stop_event,
+            max_retries=3,
+            retry_wait=10,
+        )
+        assert ok_exc is False
+        assert exc_attempts == 1
+        assert waits == []
+        assert exc_stats["bot_blocked"] is True
+
 
 class TestHooksAndStats:
-    def test_errors_not_double_counted_and_bot_detection_clears_pp_path(self) -> None:
+    def test_errors_not_double_counted_and_bot_vs_rate_limit_split(self) -> None:
         stats = dl.make_stats()
         pp_state: dict[str, str | None] = {"path": "/tmp/partial.opus"}
         logger = dl.YtdlpLogger(stats, pp_in_progress=pp_state)
@@ -389,8 +492,15 @@ class TestHooksAndStats:
         progress_hook({"status": "error"})
 
         assert stats["errors"] == 1
-        assert stats["rate_limited"] is True
+        assert stats["bot_blocked"] is True
+        assert stats["rate_limited"] is False
         assert pp_state["path"] is None
+
+        rl_stats = dl.make_stats()
+        rl_logger = dl.YtdlpLogger(rl_stats)
+        rl_logger.error("HTTP Error 429: Too Many Requests")
+        assert rl_stats["rate_limited"] is True
+        assert rl_stats["bot_blocked"] is False
 
     def test_downloaded_counted_only_after_final_movefiles_postprocessor(self) -> None:
         stats = dl.make_stats()
@@ -766,3 +876,190 @@ class TestEndToEndMain:
         assert "cached" in out
         assert "[saved]" in out
         assert "Demo [Official]" in out
+
+    def test_summary_statuses_total_row_and_hints(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(dl.shutil, "which", lambda cmd: "/usr/bin/" + cmd)
+
+        # 1. Partial run: 1 saved + 1 error -> row & Total show 'partial', exit code 0
+        class PartialYDL:
+            def __init__(self, opts: dict[str, Any]) -> None:
+                self.opts = opts
+
+            def __enter__(self) -> PartialYDL:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def download(self, urls: list[str]) -> None:
+                self.opts["postprocessor_hooks"][0](
+                    {
+                        "status": "finished",
+                        "postprocessor": "MoveFiles",
+                        "info_dict": {"id": "ok1", "title": "Good Video"},
+                    }
+                )
+                self.opts["logger"].error("ERROR: Video unavailable")
+
+        monkeypatch.setattr(yt_dlp, "YoutubeDL", PartialYDL)
+        rc = dl.main(["@partialchan"])
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "partial" in out
+        assert "done" not in out
+
+        # 2. Bot-blocked without cookies -> 'bot-blocked', Total 'failed', cookie hint, exit 1
+        class BotYDL:
+            def __init__(self, opts: dict[str, Any]) -> None:
+                self.opts = opts
+
+            def __enter__(self) -> BotYDL:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def download(self, urls: list[str]) -> None:
+                self.opts["logger"].error("ERROR: Sign in to confirm you're not a bot")
+
+        monkeypatch.setattr(yt_dlp, "YoutubeDL", BotYDL)
+        rc = dl.main(["@botchan"])
+        assert rc == 1
+        out = " ".join(capsys.readouterr().out.split())
+        assert "bot-blocked" in out
+        assert "failed" in out
+        assert "--browser firefox or --cookies cookies.txt" in out
+
+        # 3. Bot-blocked WITH cookies -> refresh-cookies hint
+        rc = dl.main(["@botchan", "--browser", "firefox"])
+        assert rc == 1
+        out = " ".join(capsys.readouterr().out.split())
+        assert "Re-export cookies.txt or refresh your browser login" in out
+
+        # 4. Generic failed error with hostile Rich markup -> safely escaped hint
+        rows = [
+            {
+                "target": "@broken",
+                "kind": "channel",
+                "downloaded": 0,
+                "planned": 0,
+                "skipped": 0,
+                "errors": 1,
+                "outcome": "failed",
+                "status": "[red]failed[/red]",
+                "last_error": "ERROR: [/bold] DNS lookup failed [Errno 8]",
+            },
+            {
+                "target": "@throttled",
+                "kind": "channel",
+                "downloaded": 0,
+                "planned": 0,
+                "skipped": 0,
+                "errors": 1,
+                "outcome": "rate-limited",
+                "status": "[red]rate-limited[/red]",
+                "last_error": "HTTP Error 429: Too Many Requests",
+            },
+        ]
+        hints = dl.build_summary_hints(rows, has_cookies=False)
+        assert any("sleep_min/sleep_max" in h for h in hints)
+        assert any("[/bold] DNS lookup failed [Errno 8]" in h for h in hints)
+
+        rec_console = Console(record=True, width=120, force_terminal=False)
+        dl.DownloadUI(console=rec_console).print_summary(
+            rows, dry_run=False, stopped=False, log_file="downloader.log", hints=hints
+        )
+        rendered = rec_console.export_text()
+        assert "Hint:" in rendered
+        assert "[/bold] DNS lookup failed [Errno 8]" in rendered
+        assert "failed" in rendered
+
+    def test_classify_outcome_precedence_and_hint_dedup_truncation(self) -> None:
+        def s(**overrides: Any) -> dict[str, Any]:
+            base = dl.make_stats()
+            base.update(overrides)
+            return base
+
+        # Precedence: stopped > bot-blocked > rate-limited > failed > partial
+        # > dry-run > up to date > ok
+        assert dl.classify_target_outcome(
+            success=False, stats=s(bot_blocked=True, rate_limited=True),
+            dry_run=False, stopped=True, date_done=False,
+        )[0] == "stopped"
+        assert dl.classify_target_outcome(
+            success=False, stats=s(bot_blocked=True, rate_limited=True),
+            dry_run=False, stopped=False, date_done=False,
+        )[0] == "bot-blocked"
+        assert dl.classify_target_outcome(
+            success=False, stats=s(rate_limited=True),
+            dry_run=False, stopped=False, date_done=False,
+        )[0] == "rate-limited"
+        assert dl.classify_target_outcome(
+            success=True, stats=s(downloaded=0, attempt_errors=1),
+            dry_run=False, stopped=False, date_done=False,
+        )[0] == "failed"
+        assert dl.classify_target_outcome(
+            success=True, stats=s(planned=0, attempt_errors=1),
+            dry_run=True, stopped=False, date_done=False,
+        )[0] == "failed"
+        assert dl.classify_target_outcome(
+            success=True, stats=s(planned=2, attempt_errors=1),
+            dry_run=True, stopped=False, date_done=False,
+        )[0] == "partial"
+        assert dl.classify_target_outcome(
+            success=True, stats=s(planned=2, attempt_errors=0),
+            dry_run=True, stopped=False, date_done=False,
+        )[0] == "dry-run"
+        assert dl.classify_target_outcome(
+            success=True, stats=s(downloaded=1, attempt_errors=0),
+            dry_run=False, stopped=False, date_done=True,
+        )[0] == "up to date"
+        assert dl.classify_target_outcome(
+            success=True, stats=s(downloaded=1, attempt_errors=0),
+            dry_run=False, stopped=False, date_done=False,
+        )[0] == "ok"
+
+        # Total row stopped takes precedence over failed
+        stopped_console = Console(record=True, width=120, force_terminal=False)
+        dl.DownloadUI(console=stopped_console).print_summary(
+            [
+                {
+                    "target": "@a",
+                    "kind": "channel",
+                    "downloaded": 0,
+                    "planned": 0,
+                    "skipped": 0,
+                    "errors": 1,
+                    "outcome": "failed",
+                    "status": "[red]failed[/red]",
+                }
+            ],
+            dry_run=False,
+            stopped=True,
+            log_file="downloader.log",
+        )
+        total_line = [
+            line for line in stopped_console.export_text().splitlines() if "Total" in line
+        ][0]
+        assert "stopped" in total_line
+
+        # Hints deduplicate repeated bot-block/rate-limit/error lines, trim >120 chars, cap at 2
+        long_err = "E" * 150
+        rows = [
+            {"target": "@b1", "outcome": "bot-blocked", "last_error": "bot"},
+            {"target": "@b2", "outcome": "bot-blocked", "last_error": "bot"},
+            {"target": "@r1", "outcome": "rate-limited", "last_error": "429"},
+            {"target": "@r2", "outcome": "rate-limited", "last_error": "429"},
+            {"target": "@f1", "outcome": "failed", "last_error": long_err},
+            {"target": "@f2", "outcome": "failed", "last_error": long_err},  # duplicate
+            {"target": "@f3", "outcome": "failed", "last_error": "second unique error"},
+            {"target": "@f4", "outcome": "failed", "last_error": "third unique error"},
+        ]
+        hints = dl.build_summary_hints(rows, has_cookies=False)
+        assert len(hints) == 4  # 1 bot + 1 rate-limit + 2 capped unique generic errors
+        assert hints[2].startswith("@f1: ") and hints[2].endswith("...")
+        assert len(hints[2].removeprefix("@f1: ")) == 120
+        assert hints[3] == "@f3: second unique error"

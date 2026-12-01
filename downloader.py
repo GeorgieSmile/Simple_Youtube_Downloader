@@ -68,11 +68,13 @@ SCHEMELESS_YOUTUBE_PREFIXES = (
     "youtu.be/",
     "www.youtu.be/",
 )
+BOT_BLOCK_PATTERNS = (
+    "sign in to confirm",
+    "not a bot",
+)
 RATE_LIMIT_PATTERNS = (
     "http error 429",
     "too many requests",
-    "sign in to confirm",
-    "not a bot",
     "http error 403",
     "rate limit",
     "rate-limit",
@@ -676,6 +678,7 @@ def make_stats() -> dict[str, Any]:
         "skipped": 0,
         "errors": 0,
         "attempt_errors": 0,
+        "bot_blocked": False,
         "rate_limited": False,
         "last_error": None,
         "_consecutive_old": 0,
@@ -683,6 +686,11 @@ def make_stats() -> dict[str, Any]:
         "_skipped_ids": set(),
         "_planned_ids": set(),
     }
+
+
+def is_bot_block_error(msg: str) -> bool:
+    lower = msg.lower()
+    return any(pattern in lower for pattern in BOT_BLOCK_PATTERNS)
 
 
 def is_rate_limit_error(msg: str) -> bool:
@@ -703,7 +711,7 @@ def should_mark_completed(
         return False
     if not success or dry_run or stopped or since_days is not None:
         return False
-    if stats["rate_limited"]:
+    if stats["rate_limited"] or stats.get("bot_blocked"):
         return False
     # Check final attempt errors so a recovered retry on an archived channel still completes,
     # while a channel with 0 downloads and unresolved errors is never marked complete.
@@ -739,8 +747,10 @@ def make_match_filter(
     def match_filter(info: dict[str, Any], *, incomplete: bool) -> str | None:
         if stop_event.is_set():
             raise DownloadCancelled("Stop requested by user")
+        if stats.get("bot_blocked"):
+            raise DownloadCancelled("YouTube bot verification requested")
         if stats["rate_limited"]:
-            raise DownloadCancelled("Rate limit or bot check detected")
+            raise DownloadCancelled("Rate limit detected")
 
         duration = info.get("duration")
         if duration is not None:
@@ -821,7 +831,10 @@ class YtdlpLogger:
 
     def warning(self, msg: str) -> None:
         log.warning(msg)
-        if is_rate_limit_error(msg):
+        if is_bot_block_error(msg):
+            self.stats["bot_blocked"] = True
+            self.stats["last_error"] = msg
+        elif is_rate_limit_error(msg):
             self.stats["rate_limited"] = True
             self.stats["last_error"] = msg
 
@@ -829,7 +842,9 @@ class YtdlpLogger:
         self.stats["errors"] += 1
         self.stats["attempt_errors"] = self.stats.get("attempt_errors", 0) + 1
         self.stats["last_error"] = msg
-        if is_rate_limit_error(msg):
+        if is_bot_block_error(msg):
+            self.stats["bot_blocked"] = True
+        elif is_rate_limit_error(msg):
             self.stats["rate_limited"] = True
         if self.pp_in_progress is not None:
             self.pp_in_progress["path"] = None
@@ -1096,6 +1111,7 @@ class DownloadUI:
         dry_run: bool,
         stopped: bool,
         log_file: str,
+        hints: Sequence[str] = (),
     ) -> None:
         table = Table(title="Run Summary", show_lines=False)
         table.add_column("Target", style="bold", overflow="fold")
@@ -1108,11 +1124,14 @@ class DownloadUI:
         total_saved = 0
         total_skipped = 0
         total_errors = 0
+        outcomes: set[str] = set()
         for row in rows:
             saved_val = row["planned"] if dry_run else row["downloaded"]
             total_saved += saved_val
             total_skipped += row["skipped"]
             total_errors += row["errors"]
+            if "outcome" in row:
+                outcomes.add(str(row["outcome"]))
             table.add_row(
                 escape(str(row["target"])),
                 escape(str(row["kind"])),
@@ -1122,6 +1141,15 @@ class DownloadUI:
                 row["status"],
             )
 
+        if stopped:
+            total_status = "[yellow]stopped[/yellow]"
+        elif outcomes & {"failed", "bot-blocked", "rate-limited"}:
+            total_status = "[red]failed[/red]"
+        elif "partial" in outcomes:
+            total_status = "[yellow]partial[/yellow]"
+        else:
+            total_status = "[green]done[/green]"
+
         table.add_section()
         table.add_row(
             "Total",
@@ -1129,7 +1157,7 @@ class DownloadUI:
             str(total_saved),
             str(total_skipped),
             str(total_errors),
-            "[yellow]stopped[/yellow]" if stopped else "[green]done[/green]",
+            total_status,
         )
         self.console.print()
         self.console.print(table)
@@ -1137,7 +1165,81 @@ class DownloadUI:
             self.console.print(
                 "[yellow]Stopped early. Re-run to continue where you left off.[/yellow]"
             )
+        for hint in hints:
+            self.console.print(f"[yellow]Hint:[/yellow] {escape(hint)}")
         self.console.print(f"[dim]Detailed log: {escape(log_file)}[/dim]")
+
+
+def classify_target_outcome(
+    *,
+    success: bool,
+    stats: dict[str, Any],
+    dry_run: bool,
+    stopped: bool,
+    date_done: bool,
+) -> tuple[str, str]:
+    """Return (outcome_key, rich_status_markup) for a processed target."""
+    saved_count = stats["planned"] if dry_run else stats["downloaded"]
+    final_errors = stats.get("attempt_errors", stats["errors"])
+
+    if stopped:
+        return "stopped", "[yellow]stopped[/yellow]"
+    if stats.get("bot_blocked"):
+        return "bot-blocked", "[red]bot-blocked[/red]"
+    if stats["rate_limited"]:
+        return "rate-limited", "[red]rate-limited[/red]"
+    if not success or (saved_count == 0 and final_errors > 0):
+        return "failed", "[red]failed[/red]"
+    if saved_count > 0 and final_errors > 0:
+        return "partial", "[yellow]partial[/yellow]"
+    if dry_run:
+        return "dry-run", "[cyan]dry-run[/cyan]"
+    if date_done:
+        return "up to date", "[green]up to date[/green]"
+    return "ok", "[green]ok[/green]"
+
+
+def build_summary_hints(rows: Sequence[dict[str, Any]], *, has_cookies: bool) -> list[str]:
+    """Build deduplicated, actionable post-run hints based on row outcomes."""
+    hints: list[str] = []
+    outcomes = {str(row.get("outcome", "")) for row in rows}
+
+    if "bot-blocked" in outcomes:
+        if has_cookies:
+            hints.append(
+                "YouTube rejected your cookies. "
+                "Re-export cookies.txt or refresh your browser login."
+            )
+        else:
+            hints.append(
+                "YouTube triggered bot verification. "
+                "Re-run with --browser firefox or --cookies cookies.txt."
+            )
+
+    if "rate-limited" in outcomes:
+        hints.append(
+            "YouTube throttled requests. "
+            "Try higher sleep_min/sleep_max or a lower rate_limit, then re-run."
+        )
+
+    seen_errors: set[str] = set()
+    for row in rows:
+        if row.get("outcome") != "failed":
+            continue
+        raw_err = row.get("last_error")
+        if not isinstance(raw_err, str) or not raw_err.strip():
+            continue
+        compact = " ".join(raw_err.split())
+        if len(compact) > 120:
+            compact = f"{compact[:117]}..."
+        if compact in seen_errors:
+            continue
+        seen_errors.add(compact)
+        hints.append(f"{row['target']}: {compact}")
+        if len(seen_errors) >= 2:
+            break
+
+    return hints
 
 
 # ── Download Execution & Retries ───────────────────────────────────────────────
@@ -1168,6 +1270,7 @@ def download_target_with_retry(
 ) -> bool:
     """Download a target with exponential backoff on exceptions or rate-limit errors."""
     for attempt in range(1, max_retries + 1):
+        stats["bot_blocked"] = False
         stats["rate_limited"] = False
         stats["attempt_errors"] = 0
         stats["_consecutive_old"] = 0
@@ -1183,12 +1286,22 @@ def download_target_with_retry(
             if stop_event.is_set():
                 cleanup_partial_file(pp_in_progress)
                 return False
+            if stats["bot_blocked"]:
+                log.error("  Aborted: YouTube requested bot verification.")
+                return False
             if not stats["rate_limited"]:
                 return True
         except Exception as exc:
             stats["errors"] += 1
             stats["attempt_errors"] += 1
             stats["last_error"] = str(exc)
+            if is_bot_block_error(str(exc)):
+                stats["bot_blocked"] = True
+            elif is_rate_limit_error(str(exc)):
+                stats["rate_limited"] = True
+            if stats["bot_blocked"]:
+                log.error("  Aborted: YouTube requested bot verification.")
+                return False
             log.warning(f"  Attempt {attempt}/{max_retries} raised error: {exc}")
             if attempt < max_retries:
                 wait = min(retry_wait * (2 ** (attempt - 1)), MAX_RETRY_WAIT)
@@ -1202,11 +1315,15 @@ def download_target_with_retry(
             log.error(f"  All {max_retries} attempts failed: {exc}")
             return False
 
+        if stats["bot_blocked"]:
+            log.error("  Aborted: YouTube requested bot verification.")
+            return False
+
         if stats["rate_limited"]:
             if attempt < max_retries:
                 wait = min(retry_wait * (2 ** (attempt - 1)), MAX_RETRY_WAIT)
                 msg = (
-                    f"Rate limit / bot check hit (attempt {attempt}/{max_retries}); "
+                    f"Rate limit hit (attempt {attempt}/{max_retries}); "
                     f"backing off {wait}s..."
                 )
                 log.warning(f"  {msg}")
@@ -1215,7 +1332,7 @@ def download_target_with_retry(
                 if stop_event.wait(wait):
                     return False
                 continue
-            log.error(f"  Aborted after {max_retries} attempts due to rate limit / bot check.")
+            log.error(f"  Aborted after {max_retries} attempts due to rate limit.")
             return False
 
         return True
@@ -1320,7 +1437,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "planned": 0,
                             "skipped": 0,
                             "errors": 0,
+                            "outcome": "cached",
                             "status": "[dim]cached[/dim]",
+                            "last_error": None,
                         }
                     )
                     continue
@@ -1372,21 +1491,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     completed.add(target.canonical_key)
                     log.info(f"  Channel marked complete: {target.canonical_key}")
 
-                final_errors = stats["attempt_errors"]
-                if stop_event.is_set():
-                    status_label = "[yellow]stopped[/yellow]"
-                elif stats["rate_limited"]:
-                    status_label = "[red]rate-limited[/red]"
+                outcome, status_label = classify_target_outcome(
+                    success=success,
+                    stats=stats,
+                    dry_run=cfg.dry_run,
+                    stopped=stop_event.is_set(),
+                    date_done=date_done_ref[0],
+                )
+                if outcome in {"failed", "bot-blocked", "rate-limited"}:
                     any_failed = True
-                elif not success or (stats["downloaded"] == 0 and final_errors > 0):
-                    status_label = "[red]failed[/red]"
-                    any_failed = True
-                elif cfg.dry_run:
-                    status_label = "[cyan]dry-run[/cyan]"
-                elif date_done_ref[0]:
-                    status_label = "[green]up to date[/green]"
-                else:
-                    status_label = "[green]ok[/green]"
 
                 summary_rows.append(
                     {
@@ -1396,7 +1509,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "planned": stats["planned"],
                         "skipped": stats["skipped"],
                         "errors": stats["errors"],
+                        "outcome": outcome,
                         "status": status_label,
+                        "last_error": stats["last_error"],
                     }
                 )
     except KeyboardInterrupt:
@@ -1406,11 +1521,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
 
+    hints = build_summary_hints(
+        summary_rows,
+        has_cookies=bool(cfg.browser or cfg.cookiefile),
+    )
     ui.print_summary(
         summary_rows,
         dry_run=cfg.dry_run,
         stopped=stop_event.is_set(),
         log_file=cfg.log_file,
+        hints=hints,
     )
     return 1 if any_failed else 0
 
